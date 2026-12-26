@@ -234,10 +234,15 @@ func TestPublishWorkflowJobs(t *testing.T) {
 		"registry: ghcr.io",
 		"password: ${{ secrets.GITHUB_TOKEN }}",
 		"/commits/main",
-		"github.sha",
 		"imagetools create",
 		"${IMAGE}:latest",
-		"needs.publish.outputs.digest",
+		// Reconciles the current main tip rather than only the triggering commit.
+		"sha-${tip}",
+		"imagetools inspect",
+		"--format '{{.Manifest.Digest}}'",
+		"${IMAGE}@${digest}",
+		"new_tip",
+		"main moved from $tip to $new_tip during promotion; reconciling again",
 	} {
 		if !strings.Contains(promRaw, want) {
 			t.Errorf("promote job missing %q", want)
@@ -246,6 +251,37 @@ func TestPublishWorkflowJobs(t *testing.T) {
 	// Promote must not rebuild.
 	if strings.Contains(promRaw, "build-push-action") {
 		t.Error("promote job must not rebuild the image")
+	}
+	// The promote job must resolve the tip, not trust the triggering SHA.
+	if !strings.Contains(promRaw, "resolve_tip") {
+		t.Error("promote job must resolve the current main tip")
+	}
+	if strings.Contains(promRaw, "if [ \"$tip\" != \"${{ github.sha }}\" ]") {
+		t.Error("promote job must not skip when a newer tip exists; it must reconcile the tip")
+	}
+}
+
+func TestPromoteReconcilesOverlappingPublications(t *testing.T) {
+	// Simulate the overlapping publication sequence from the review: A is running,
+	// C (current tip) and then older B queue; only one pending survives.
+	// The promote script always resolves the current tip and promotes that image,
+	// so whichever job runs last promotes the tip image (not its own SHA).
+	raw := readFile(t, ".github/workflows/publish-ghcr.yml")
+	promoteIdx := strings.Index(raw, "promote:")
+	if promoteIdx < 0 {
+		t.Fatal("promote job not found")
+	}
+	promoteRaw := raw[promoteIdx:]
+	// It checks the tip image exists, promotes the tip's digest, and rechecks the tip after retagging.
+	checkIdx := strings.Index(promoteRaw, "imagetools inspect")
+	tagIdx := strings.Index(promoteRaw, "imagetools create")
+	recheckIdx := strings.Index(promoteRaw, "new_tip")
+	if checkIdx <= 0 || tagIdx <= checkIdx || recheckIdx <= tagIdx {
+		t.Errorf("promote job must inspect tip image, tag it, then recheck tip (inspect=%d create=%d recheck=%d)", checkIdx, tagIdx, recheckIdx)
+	}
+	// Older B's promotion does not skip; it finds main's tip (C) and promotes C's image.
+	if strings.Contains(promoteRaw, "if [ \"$tip\" != \"${{ github.sha }}\" ]; then") {
+		t.Error("older build must not skip promotion when main tip differs")
 	}
 }
 

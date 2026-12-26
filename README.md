@@ -198,9 +198,17 @@ Prepare the secret and config:
 mkdir -p secrets
 install -m 600 /dev/null secrets/owui_key
 # write an admin-owned Open WebUI API key into secrets/owui_key
+sudo chown 10001:10001 secrets/owui_key
 cp config.example.yaml config.yaml
 # edit config.yaml (prefixes, allowlist)
 ```
+
+The worker runs as UID/GID 10001. On native Linux (rootful Docker without user-namespace
+remapping), Compose implements file-backed secrets as bind mounts and preserves the host
+file's ownership and mode, so `secrets/owui_key` must be owned by `10001:10001` (keep mode
+600) or the worker cannot read it and exits with status 2 before making any HTTP request.
+Docker Desktop may map ownership differently; if the file is already readable by the
+container user, the `chown` is a harmless no-op.
 
 The image creates `/data` owned by UID/GID 10001, so a fresh named volume is writable by
 the non-root runtime user. If you bind-mount a host directory instead, `chown 10001:10001`
@@ -489,10 +497,14 @@ Behavior scenarios verified through the test suite (`go test -race ./...`):
     present; exports the digest as job output.
 - Job `promote` (`needs: publish`): `contents: read`, `packages: write`;
   `concurrency: {group: ghcr-promote, cancel-in-progress: false}`;
-  re-authenticates to `ghcr.io`, fetches `https://api.github.com/repos/<repo>/commits/main`,
-  and only if that SHA still equals `github.sha` runs
-  `docker buildx imagetools create --tag <IMAGE>:latest <IMAGE>@<published digest>` (no
-  rebuild). If a newer commit is the tip, it logs and exits 0 without changing `latest`.
+  re-authenticates to `ghcr.io`, resolves the current `main` tip from
+  `https://api.github.com/repos/<repo>/commits/main`, inspects that tip's
+  `<IMAGE>:sha-<tip>` image to get its digest, and runs
+  `docker buildx imagetools create --tag <IMAGE>:latest <IMAGE>@<digest>` (no rebuild).
+  Because GitHub keeps only one pending job per concurrency group, an older build's
+  promotion does not skip when a newer tip exists: it promotes whichever commit is the
+  current tip at that moment, then rechecks the tip and repeats if `main` moved during
+  promotion. `latest` therefore always ends up pointing at the current tip's image.
 - No `always()` or `continue-on-error` is used anywhere, so a failed `checks` job prevents
   login and publication.
 
@@ -503,7 +515,7 @@ Behavior scenarios verified through the test suite (`go test -race ./...`):
 | PR, including a fork | Read-only CI; no registry login or push. |
 | Push to main with formatting, lint, test or coverage failure | `checks` fails; no image published. |
 | Passing main push, including docs-only | One CI run through reusable workflow; `sha-<full-sha>` image for `linux/amd64` and `linux/arm64`. |
-| Two main builds finish out of order | Each retains its `sha-<sha>` image; only the current main tip promotes `latest`. |
+| Two main builds finish out of order | Each retains its `sha-<sha>` image; the serialized promotion resolves the current main tip and promotes that tip's digest to `latest`. |
 | Recreate the service with a previous image | Previous image starts with the persistent state volume; rollback procedure below restores unchanged owned fields. |
 
 These workflow behaviors (triggers, pinned SHAs, permissions, job dependencies, tag
@@ -514,7 +526,8 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
 
 | Symptom | Cause in this design | Next step |
 | --- | --- | --- |
-| HTTP 401/403 on `/api/models` or `/api/v1/models/all` | Missing/invalid `OWUI_KEY`/`OWUI_KEY_FILE`, non-admin key, or Open WebUI API key endpoint restrictions | Use an admin-owned key, check the secret file permissions/content; `/api/v1/models/all` is admin-only. The worker stops writing and exits 1. |
+| Startup exits with status 2 and a secret file error | `OWUI_KEY_FILE` is missing, empty or not readable by UID 10001 | Make the secret file readable by the container user (for native Linux: `sudo chown 10001:10001 secrets/owui_key`, mode 600). This happens before any HTTP request and is distinct from an HTTP 401/403 response below. |
+| HTTP 401/403 on `/api/models` or `/api/v1/models/all` | Missing/invalid `OWUI_KEY`/`OWUI_KEY_FILE`, non-admin key, or Open WebUI API key endpoint restrictions | Use an admin-owned key, check the secret file content; `/api/v1/models/all` is admin-only. The worker stops writing and exits 1. |
 | HTTP 401/403 on `/api/v1/models/model` | The admin user has `BYPASS_ADMIN_ACCESS_CONTROL=false`, or the record is not writable | Enable bypass or grant write access; the model is skipped with an error. |
 | A model is discovered but never changed | Prefix mismatch, model not in `apply_allowlist`, or `apply_all_mapped_models: false`, or `SYNC_MODE=dry-run` | Check `dry-run plan` log reasons and `unresolved` count; verify `connections.<key>.prefix` matches the Open WebUI Prefix ID exactly (no dot). |
 | "model has no saved record" / create is skipped | Model is a preset (`base_model_id` set), disabled, or lacked native fields | Check the reasons; only unsaved base models with an eligible owned field are created |
@@ -601,7 +614,9 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
 - Never commit `secrets/`, `data/`, `config.yaml` or `.sqlite3` files; they are in
   `.gitignore` and `.dockerignore`.
 - Use an admin-owned Open WebUI API key, keep it in a secret mount (`/run/secrets/owui_key`,
-  mode 600), and never paste it into logs or config files.
+  mode 600), and never paste it into logs or config files. On native Linux the host file
+  must be owned by the worker's runtime UID/GID (`sudo chown 10001:10001 secrets/owui_key`)
+  because Compose bind-mounts file-backed secrets.
 - The container drops all capabilities, sets `no-new-privileges`, runs as UID/GID 10001
   with a read-only root filesystem, publishes no ports and does not mount the Docker socket.
 - The worker never logs the API key, request headers, prompts or full model records, and

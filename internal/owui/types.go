@@ -164,6 +164,18 @@ type SavedModel struct {
 	HasParams    bool           `json:"-"`
 }
 
+// RawJSON is a pre-encoded JSON value emitted verbatim by encoding/json. It is
+// used to preserve the ordered option keys of a model control.
+type RawJSON []byte
+
+// MarshalJSON returns the raw bytes.
+func (r RawJSON) MarshalJSON() ([]byte, error) {
+	if len(r) == 0 {
+		return []byte("null"), nil
+	}
+	return r, nil
+}
+
 // ModelForm is the create/update request payload.
 type ModelForm struct {
 	ID            string         `json:"id"`

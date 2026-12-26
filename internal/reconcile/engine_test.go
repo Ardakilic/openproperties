@@ -50,10 +50,11 @@ type fakeOWUI struct {
 }
 
 type requestLog struct {
-	Method string
-	Path   string
-	Query  string
-	Body   map[string]any
+	Method  string
+	Path    string
+	Query   string
+	Body    map[string]any
+	RawBody string
 }
 
 func newFakeOWUI(t *testing.T) *fakeOWUI {
@@ -226,9 +227,10 @@ func (f *fakeOWUI) handleGetOrUpdateSaved(w http.ResponseWriter, r *http.Request
 func (f *fakeOWUI) handleCreate(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	rawBody := readRawBody(r)
 	var body map[string]any
-	readJSONBody(r, &body)
-	f.requests = append(f.requests, requestLog{Method: r.Method, Path: r.URL.Path, Body: body})
+	decodeJSONBody(rawBody, &body)
+	f.requests = append(f.requests, requestLog{Method: r.Method, Path: r.URL.Path, Body: body, RawBody: rawBody})
 	if f.failCreate {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -262,9 +264,10 @@ func (f *fakeOWUI) handleCreate(w http.ResponseWriter, r *http.Request) {
 func (f *fakeOWUI) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	rawBody := readRawBody(r)
 	var body map[string]any
-	readJSONBody(r, &body)
-	f.requests = append(f.requests, requestLog{Method: r.Method, Path: r.URL.Path, Body: body})
+	decodeJSONBody(rawBody, &body)
+	f.requests = append(f.requests, requestLog{Method: r.Method, Path: r.URL.Path, Body: body, RawBody: rawBody})
 	id, _ := body["id"].(string)
 	rec, ok := f.saved[id]
 	if !ok {
@@ -358,9 +361,13 @@ func (f *fakeOWUI) handleConnectionModels(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
 }
 
-func readJSONBody(r *http.Request, out any) {
+func readRawBody(r *http.Request) string {
 	b, _ := io.ReadAll(r.Body)
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+	return string(b)
+}
+
+func decodeJSONBody(raw string, out any) {
+	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	_ = dec.Decode(out)
 }

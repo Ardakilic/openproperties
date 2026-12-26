@@ -76,7 +76,7 @@ The repository SHALL provide `.github/workflows/publish-ghcr.yml` triggered by `
 
 #### Scenario: Job definitions and permissions
 - **WHEN** the workflow file is inspected
-- **THEN** `checks` uses `./.github/workflows/ci.yml` with `contents: read` and no inherited secrets; `publish` has `contents: read` and `packages: write`, checks out the triggering SHA, logs in to `ghcr.io` with `github.actor` and `secrets.GITHUB_TOKEN`, pushes one `linux/amd64,linux/arm64` index tagged `sha-<full-sha>`, inspects both platforms and passes the digest; `promote` has `contents: read` and `packages: write`, is serialized, re-authenticates and retags that digest as `latest` only when the triggering SHA is still the `main` tip
+- **THEN** `checks` uses `./.github/workflows/ci.yml` with `contents: read` and no inherited secrets; `publish` has `contents: read` and `packages: write`, checks out the triggering SHA, logs in to `ghcr.io` with `github.actor` and `secrets.GITHUB_TOKEN`, pushes one `linux/amd64,linux/arm64` index tagged `sha-<full-sha>`, inspects both platforms and passes the digest; `promote` has `contents: read` and `packages: write`, is serialized, re-authenticates, resolves the current `main` tip, verifies and inspects that tip's `sha-<tip>` image, retags that digest as `latest`, and rechecks the tip after retagging so the latest tip image is always the one promoted
 
 #### Scenario: Main push with CI failure
 - **WHEN** any check (format, module, vet, lint, test, race, coverage, container smoke) fails on a push to `main`
@@ -92,11 +92,11 @@ The repository SHALL provide `.github/workflows/publish-ghcr.yml` triggered by `
 
 #### Scenario: Out-of-order builds only promote the tip
 - **WHEN** older commit A finishes after newer commit B and B is the current `main` tip
-- **THEN** A retains its own `sha-A` image but does not overwrite `latest`; B's digest remains `latest`
+- **THEN** A retains its own `sha-A` image, and its promotion resolves the current tip B, verifies `sha-B` exists, and sets `latest` to B's digest (never to A)
 
-#### Scenario: Promote job rechecks tip inside serialization
-- **WHEN** a newer commit reaches `main` between the build and the promote step
-- **THEN** the promote step re-fetches `main`'s head and skips retagging `latest` for the older SHA
+#### Scenario: Promote job reconciles the tip inside serialization
+- **WHEN** a newer commit reaches `main` between the build and the promote step, or an older pending promotion replaces the tip's pending promotion
+- **THEN** the promote step resolves `main`'s current head, verifies that tip's `sha-<tip>` image exists, retags that image's digest as `latest`, and rechecks the tip afterwards, repeating if `main` moved during promotion
 
 #### Scenario: GHCR namespace is lowercase
 - **WHEN** the repository slug is `Ardakilic/openproperties`

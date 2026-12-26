@@ -205,6 +205,116 @@ func (c *Control) ToMap() map[string]any {
 	return m
 }
 
+// OrderedControl wraps a Control so JSON encoding preserves the declared option
+// order (Go maps sort keys, which would otherwise reorder Open WebUI's menu).
+type OrderedControl struct {
+	Control *Control
+}
+
+// MarshalJSON encodes the control with option keys in declared order.
+func (o OrderedControl) MarshalJSON() ([]byte, error) {
+	if o.Control == nil {
+		return []byte("null"), nil
+	}
+	return []byte(o.Control.OrderedJSON()), nil
+}
+
+// ControlFromMap reconstructs a Control from a decoded JSON map, using the
+// canonical option order (off, max, xhigh, high, medium, low, minimal, then
+// lexical for unknown IDs). It returns nil for non-map values.
+func ControlFromMap(v any) *Control {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	c := &Control{}
+	if s, ok := m["label"].(string); ok {
+		c.Label = s
+	}
+	if s, ok := m["description"].(string); ok {
+		c.Description = s
+	}
+	opts, ok := m["options"].(map[string]any)
+	if !ok {
+		return c
+	}
+	ids := make([]string, 0, len(opts))
+	for k := range opts {
+		ids = append(ids, k)
+	}
+	sort.SliceStable(ids, func(i, j int) bool {
+		ri, rj := OptionRank(ids[i]), OptionRank(ids[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		om, ok := opts[id].(map[string]any)
+		if !ok {
+			continue
+		}
+		label, _ := om["label"].(string)
+		params, _ := om["params"].(map[string]any)
+		c.Options = append(c.Options, Option{ID: id, Label: label, Params: params})
+	}
+	return c
+}
+
+// OptionRank returns the canonical display rank of an option ID.
+func OptionRank(id string) int {
+	switch id {
+	case "off":
+		return 0
+	case "max":
+		return 1
+	case "xhigh":
+		return 2
+	case "high":
+		return 3
+	case "medium":
+		return 4
+	case "low":
+		return 5
+	case "minimal":
+		return 6
+	default:
+		return 100
+	}
+}
+
+// NormalizeControlMap returns a copy of a control value with Open WebUI's
+// default `display: "menu"` normalized to absence. Open WebUI's ModelControl
+// excludes display when it equals "menu", so a written control reads back
+// without the key. Non-control values are returned unchanged.
+func NormalizeControlMap(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return v
+	}
+	if _, hasOptions := m["options"]; !hasOptions {
+		return v
+	}
+	if display, ok := m["display"].(string); ok && display == "menu" {
+		cp := make(map[string]any, len(m))
+		for k, val := range m {
+			if k == "display" {
+				continue
+			}
+			cp[k] = val
+		}
+		return cp
+	}
+	return v
+}
+
+// EqualControl compares two control values treating an omitted display and
+// display: "menu" as equal, while still comparing labels, option IDs, option
+// labels and option parameters.
+func EqualControl(a, b any) bool {
+	return jsonEqual(NormalizeControlMap(a), NormalizeControlMap(b))
+}
+
 // OrderedJSON serializes the control with option keys in declared order.
 func (c *Control) OrderedJSON() string {
 	if c == nil {

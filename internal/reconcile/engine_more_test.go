@@ -777,10 +777,16 @@ func TestEngineRecoveryWithdrawalRemovesOwnership(t *testing.T) {
 	defer h.close()
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
-	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	// Start with a blank description so the first apply takes ownership of it.
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
 	e := h.engine("apply", nil, true)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	got1, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	managed1, _ := store.ParseManaged(got1.ManagedJSON)
+	if _, owned := managed1[OwnedDescription]; !owned {
+		t.Fatalf("description must be owned after run1: %+v", managed1)
 	}
 	// Provider now supplies its own description so the planner does not refill
 	// the withdrawn generated description.
@@ -1295,5 +1301,207 @@ func TestEngineAmbiguousNetworkThenPermissionThroughRealClientKeepsPending(t *te
 	}
 	if len(h.fake.writes()) != 0 {
 		t.Errorf("no write should have reached the server: %+v", h.fake.writes())
+	}
+}
+
+func TestEngineWritePayloadPreservesOptionOrder(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	// Create path: raw JSON body must list options in off,max,high,low order.
+	h.fake.setLive(dsLive("deepseek-flash"))
+	e := h.engine("apply", nil, true)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("create run: %s", res.ExitReason)
+	}
+	creates := h.fake.requestsFor(http.MethodPost, "/api/v1/models/create")
+	if len(creates) != 1 {
+		t.Fatalf("expected 1 create, got %d", len(creates))
+	}
+	assertOptionOrder(t, creates[0].RawBody, []string{"off", "max", "high", "low"})
+
+	// Update path: raw JSON body must also preserve order.
+	h.fake.resetRequests()
+	live := dsLive("deepseek-flash")
+	live["effort"] = map[string]any{"supported_levels": []any{"minimal", "low", "high", "max"}}
+	h.fake.setLive(live)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("update run: %s", res.ExitReason)
+	}
+	updates := h.fake.requestsFor(http.MethodPost, "/api/v1/models/model/update")
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 update, got %d", len(updates))
+	}
+	assertOptionOrder(t, updates[0].RawBody, []string{"off", "max", "high", "low", "minimal"})
+}
+
+func assertOptionOrder(t *testing.T, rawBody string, want []string) {
+	t.Helper()
+	var envelope struct {
+		Params struct {
+			ModelControls map[string]json.RawMessage `json:"model_controls"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(rawBody), &envelope); err != nil {
+		t.Fatalf("decode raw body: %v", err)
+	}
+	ctrlRaw := string(envelope.Params.ModelControls["catalogThinking"])
+	prev := -1
+	for _, id := range want {
+		idx := strings.Index(ctrlRaw, `"`+id+`":`)
+		if idx < 0 {
+			t.Fatalf("option %q missing from raw body: %s", id, ctrlRaw)
+		}
+		if idx <= prev {
+			t.Errorf("option %q not serialized in declared order %v: %s", id, want, ctrlRaw)
+		}
+		prev = idx
+	}
+}
+
+func TestEngineReplansOnContentChangeWithSameTimestamp(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	// Force a desired change and have an operator change the record in the pre-write re-read,
+	// WITHOUT changing UpdatedAt (same second).
+	live := dsLive("deepseek-flash")
+	live["effort"] = map[string]any{"supported_levels": []any{"low", "high"}}
+	h.fake.setLive(live)
+	h.fake.resetRequests()
+	e.Client = &sameTimestampEditClient{reconcileAPIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	// The operator edit (a pre-existing control) must be preserved, not overwritten.
+	rec := h.fake.savedCopy("ds.deepseek-flash")
+	if controlOf(t, rec)["label"] != "Operator" {
+		t.Errorf("operator edit overwritten: %+v", controlOf(t, rec))
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("no write should overwrite the operator edit: %d %+v", len(h.fake.writes()), h.fake.writes())
+	}
+}
+
+type sameTimestampEditClient struct {
+	reconcileAPIClient
+	fake *fakeOWUI
+	id   string
+	done bool
+}
+
+func (c *sameTimestampEditClient) GetSaved(ctx context.Context, id string) (*owui.SavedModel, error) {
+	if id == c.id && !c.done {
+		c.done = true
+		rec := c.fake.savedCopy(id)
+		if rec != nil {
+			params, _ := rec["params"].(map[string]any)
+			if params == nil {
+				params = map[string]any{}
+			}
+			params["model_controls"] = map[string]any{"catalogThinking": map[string]any{
+				"label": "Operator", "display": "menu",
+				"options": map[string]any{"only": map[string]any{"label": "Only", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}}},
+			}}
+			rec["params"] = params
+			// Note: updated_at intentionally unchanged.
+			c.fake.setSaved(id, rec)
+		}
+	}
+	return c.reconcileAPIClient.GetSaved(ctx, id)
+}
+
+func TestEngineReadbackTreatsOmittedDisplayMenuAsEqual(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	// Simulate Open WebUI's ModelControl.exclude_if: display:menu is omitted on readback.
+	e.Client = &omitDisplayClient{reconcileAPIClient: e.Client}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.Status != store.StatusSynced {
+		t.Errorf("status = %q, want synced", got.Status)
+	}
+	if got.PendingJSON != nil {
+		t.Errorf("pending should be cleared")
+	}
+	if len(h.fake.writes()) != 1 {
+		t.Errorf("expected 1 write, got %d", len(h.fake.writes()))
+	}
+}
+
+type omitDisplayClient struct{ reconcileAPIClient }
+
+func (c *omitDisplayClient) GetSaved(ctx context.Context, id string) (*owui.SavedModel, error) {
+	m, err := c.reconcileAPIClient.GetSaved(ctx, id)
+	if err != nil || m == nil {
+		return m, err
+	}
+	if m.Params != nil {
+		if controls, ok := m.Params["model_controls"].(map[string]any); ok {
+			if ctrl, ok := controls[ControlKey].(map[string]any); ok {
+				if ctrl["display"] == "menu" {
+					delete(ctrl, "display")
+				}
+			}
+		}
+	}
+	return m, nil
+}
+
+func TestEngineRecoveryTreatsOmittedDisplayMenuAsEqual(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	// Last applied control has display:menu; the remote record (as Open WebUI reads it back) omits display.
+	lastApplied := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
+	}}
+	savedControl := map[string]any{"label": "Thinking", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
+	}}
+	rec := h.fake.savedCopy("ds.deepseek-flash")
+	rec["params"].(map[string]any)["model_controls"] = map[string]any{ControlKey: savedControl}
+	h.fake.setSaved("ds.deepseek-flash", rec)
+	managed := map[string]store.ManagedEntry{OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: lastApplied, VerifiedAt: 1}}
+	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
+		ObservedJSON: "{}", ManagedJSON: string(mustMarshal(managed)), Status: store.StatusPending, LastSeenAt: 1, LastCheckedAt: 1}
+	if err := h.store.BeginPending(ctx, row, store.PendingWrite{
+		Op: "update", Intended: map[string]any{OwnedControl: lastApplied},
+		Prior: map[string]any{OwnedControl: map[string]any{"present": false, "value": nil}}, StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.seedWorkerHistory("ds.deepseek-flash", 1)
+	h.restart()
+	e := h.engine("apply", nil, true)
+	if err := e.recoverPending(ctx, h.now); err != nil {
+		t.Fatalf("recoverPending: %v", err)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.PendingJSON != nil {
+		t.Errorf("pending should be cleared")
+	}
+	if got.Status != store.StatusSynced {
+		t.Errorf("status = %q, want synced", got.Status)
+	}
+	managed2, _ := store.ParseManaged(got.ManagedJSON)
+	if _, ok := managed2[OwnedControl]; !ok {
+		t.Errorf("ownership should be finalized: %+v", managed2)
 	}
 }

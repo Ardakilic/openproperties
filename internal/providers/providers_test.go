@@ -1291,3 +1291,69 @@ func TestCatalogProvenanceRecordedForPartialReasoningFill(t *testing.T) {
 		t.Errorf("provider-only facts must not record catalog provenance: %+v", facts2)
 	}
 }
+
+func TestEqualControlTreatsOmittedDisplayMenuAsEqual(t *testing.T) {
+	withDisplay := map[string]any{
+		"label": "Thinking", "display": "menu",
+		"options": map[string]any{
+			"off":  map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			"high": map[string]any{"label": "High", "params": map[string]any{"reasoning_effort": "high"}},
+		},
+	}
+	withoutDisplay := map[string]any{
+		"label": "Thinking",
+		"options": map[string]any{
+			"off":  map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			"high": map[string]any{"label": "High", "params": map[string]any{"reasoning_effort": "high"}},
+		},
+	}
+	if !EqualControl(withDisplay, withoutDisplay) {
+		t.Error("omitted display should equal display:menu")
+	}
+	if !EqualControl(withoutDisplay, withDisplay) {
+		t.Error("comparison should be symmetric")
+	}
+	// Non-default display must still differ.
+	slider := map[string]any{
+		"label": "Thinking", "display": "slider",
+		"options": map[string]any{
+			"off":  map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			"high": map[string]any{"label": "High", "params": map[string]any{"reasoning_effort": "high"}},
+		},
+	}
+	if EqualControl(slider, withoutDisplay) {
+		t.Error("slider must not equal menu")
+	}
+	// Labels, option IDs and option params still compared.
+	if EqualControl(withDisplay, map[string]any{"label": "Other", "options": withDisplay["options"]}) {
+		t.Error("label difference must be detected")
+	}
+	if EqualControl(withDisplay, map[string]any{"label": "Thinking", "options": map[string]any{
+		"off": map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+	}}) {
+		t.Error("missing option must be detected")
+	}
+	if EqualControl(withDisplay, map[string]any{"label": "Thinking", "options": map[string]any{
+		"off":  map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+		"high": map[string]any{"label": "High", "params": map[string]any{"reasoning_effort": "low"}},
+	}}) {
+		t.Error("option param difference must be detected")
+	}
+	// Non-control values pass through unchanged.
+	if NormalizeControlMap("x") != "x" {
+		t.Error("non-map should be unchanged")
+	}
+	if nm, ok := NormalizeControlMap(map[string]any{"display": "menu"}).(map[string]any); !ok || nm["display"] != "menu" {
+		t.Error("map without options should be unchanged")
+	}
+	if NormalizeControlMap(nil) != nil {
+		t.Error("nil should be unchanged")
+	}
+	if s, ok := NormalizeControlMap(withDisplay).(map[string]any); !ok || s["display"] != nil {
+		t.Errorf("display:menu should be removed: %+v", s)
+	}
+	// If display is non-string, it is kept.
+	if nm, ok := NormalizeControlMap(map[string]any{"display": 1, "options": map[string]any{}}).(map[string]any); !ok || nm["display"] != 1 {
+		t.Error("non-string display should be preserved")
+	}
+}

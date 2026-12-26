@@ -1200,7 +1200,7 @@ func TestEqualJSONAndDeepEqual(t *testing.T) {
 }
 
 func TestControlFromAny(t *testing.T) {
-	c := controlFromAny(map[string]any{
+	c := providers.ControlFromMap(map[string]any{
 		"label": "Thinking", "description": "d",
 		"options": map[string]any{
 			"low":  map[string]any{"label": "Low", "params": map[string]any{"reasoning_effort": "low"}},
@@ -1218,30 +1218,30 @@ func TestControlFromAny(t *testing.T) {
 	if c.Options[0].ID != "off" || c.Options[1].ID != "max" || c.Options[2].ID != "high" || c.Options[3].ID != "low" {
 		t.Errorf("canonical order wrong: %v", c.OptionIDs())
 	}
-	if controlFromAny("not a map") != nil {
+	if providers.ControlFromMap("not a map") != nil {
 		t.Error("non-map should return nil")
 	}
-	if controlFromAny(nil) != nil {
+	if providers.ControlFromMap(nil) != nil {
 		t.Error("nil should return nil")
 	}
-	c2 := controlFromAny(map[string]any{"label": "L"})
+	c2 := providers.ControlFromMap(map[string]any{"label": "L"})
 	if c2.Label != "L" || len(c2.Options) != 0 {
 		t.Errorf("no options control = %+v", c2)
 	}
 	// Option with bad type skipped
-	c3 := controlFromAny(map[string]any{"options": map[string]any{"x": "bad", "y": map[string]any{"label": "Y"}}})
+	c3 := providers.ControlFromMap(map[string]any{"options": map[string]any{"x": "bad", "y": map[string]any{"label": "Y"}}})
 	if len(c3.Options) != 1 || c3.Options[0].ID != "y" {
 		t.Errorf("bad option not skipped: %+v", c3.Options)
 	}
 	// Unknown option id rank 100 still included
-	c4 := controlFromAny(map[string]any{"options": map[string]any{"zzz": map[string]any{"label": "Z"}}})
+	c4 := providers.ControlFromMap(map[string]any{"options": map[string]any{"zzz": map[string]any{"label": "Z"}}})
 	if len(c4.Options) != 1 || c4.Options[0].ID != "zzz" {
 		t.Errorf("unknown option missing: %+v", c4.Options)
 	}
 }
 
 func TestHelpers(t *testing.T) {
-	if optionRank("off") != 0 || optionRank("max") != 1 || optionRank("minimal") != 6 || optionRank("other") != 100 {
+	if providers.OptionRank("off") != 0 || providers.OptionRank("max") != 1 || providers.OptionRank("minimal") != 6 || providers.OptionRank("other") != 100 {
 		t.Error("optionRank wrong")
 	}
 	if formatInt(0) != "0" || formatInt(1234567) != "1,234,567" || formatInt(-1234) != "-1,234" {
@@ -1665,5 +1665,35 @@ func TestControlSourceUsesCatalogWhenControlDependsOnCatalog(t *testing.T) {
 	facts2 := providers.ParseLiveRow(spec, row2)
 	if got := controlSource(providers.CompileControl(spec, facts2), Input{Spec: spec, Facts: facts2}); got != "provider:opencode" {
 		t.Errorf("provider-only control attributed to %q", got)
+	}
+}
+
+func TestPlannerOwnershipCheckTreatsOmittedDisplayAsEqual(t *testing.T) {
+	spec := openRouterSpec()
+	facts := openRouterFacts(t)
+	// The worker wrote a control with display:menu (stored in managed_json).
+	lastApplied := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"reasoning": map[string]any{"effort": "max"}}},
+	}}
+	// Open WebUI omits display:menu on readback, so the saved control has no display key.
+	savedControl := map[string]any{"label": "Thinking", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"reasoning": map[string]any{"effort": "max"}}},
+	}}
+	managed := map[string]store.ManagedEntry{OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: lastApplied, VerifiedAt: 1}}
+	in := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: map[string]any{"model_controls": map[string]any{"catalogThinking": savedControl}},
+		Meta:   map[string]any{"description": "Existing"}}
+	in.Prev = &store.Row{Instance: "home", ConnectionKey: spec.Key, UpstreamID: "z-ai/glm-5.3", OWUIID: "or.z-ai/glm-5.3", ManagedJSON: string(mustMarshal(managed))}
+	in.Policy = applyPolicy("or.z-ai/glm-5.3")
+	d := Plan(in)
+	if d.Action == ActionConflict {
+		t.Fatalf("omitted display:menu must not be treated as operator edit: %+v", d.Fields)
+	}
+	for _, f := range d.Fields {
+		if f.Path == OwnedControl && f.Action == ActionConflict {
+			t.Errorf("control should not conflict: %+v", f)
+		}
 	}
 }

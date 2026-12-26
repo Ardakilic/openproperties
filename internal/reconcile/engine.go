@@ -654,18 +654,18 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 			if !fresh.CanWrite() || !fresh.HasCompleteParams() {
 				return false, fmt.Errorf("record %s lacks write_access or params", d.OWUIID)
 			}
-			// Re-plan if the record changed since planning.
-			if saved != nil && fresh.UpdatedAt != saved.UpdatedAt {
-				// Re-run the planner with the fresh record.
-				replan := e.replanWith(ctx, d, facts, fresh, matched, now)
-				if replan.Action != ActionUpdate && replan.Action != ActionCreate {
-					*d = replan
-					e.persistNonWrite(ctx, d, facts, now, fresh)
-					log.Info("re-plan after change", "model", d.OWUIID, "action", d.Action, "status", d.Status)
-					return false, nil
-				}
+			// Always re-plan against the fresh record: Open WebUI timestamps have
+			// whole-second resolution, so an operator edit within the same second
+			// as the inventory read would otherwise be overwritten by the older plan.
+			// The update payload is built from that fresh record.
+			replan := e.replanWith(ctx, d, facts, fresh, matched, now)
+			if replan.Action != ActionUpdate && replan.Action != ActionCreate {
 				*d = replan
+				e.persistNonWrite(ctx, d, facts, now, fresh)
+				log.Info("re-plan after fresh read", "model", d.OWUIID, "action", d.Action, "status", d.Status)
+				return false, nil
 			}
+			*d = replan
 			saved = fresh
 		}
 	}
@@ -675,6 +675,9 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 		payloadParams = filterOwnedParams(payloadParams, *d)
 		payloadMeta = filterOwnedMeta(payloadMeta, *d)
 	}
+	// Preserve the compiled option order (off, max, high, ...) in the outgoing
+	// JSON; Go map serialization would sort the option keys alphabetically.
+	encodeOrderedControl(payloadParams, *d)
 
 	// Build pending record.
 	intended := map[string]any{}
@@ -758,6 +761,7 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 		// Retry once with the fresh record.
 		*d = replan
 		p2, m2 := ApplyDecision(toSavedRecord(fresh), *d)
+		encodeOrderedControl(p2, *d)
 		form.Params = p2
 		form.Meta = m2
 		form.Name = fresh.Name
@@ -902,7 +906,7 @@ func verifyOwnedFields(after *owui.SavedModel, d Decision, managed map[string]st
 		if !present {
 			return false
 		}
-		if !equalJSON(current, entry.LastApplied) {
+		if !pathValueEqual(f.Path, current, entry.LastApplied) {
 			return false
 		}
 	}
@@ -1009,7 +1013,7 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 				}
 				continue
 			}
-			if !ok || !equalJSON(cur, want) {
+			if !ok || !pathValueEqual(path, cur, want) {
 				intendedMatch = false
 			}
 		}
@@ -1019,7 +1023,7 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 			wantVal := priorMap["value"]
 			cur, ok := readPath(remote, path)
 			if wantPresent {
-				if !ok || !equalJSON(cur, wantVal) {
+				if !ok || !pathValueEqual(path, cur, wantVal) {
 					priorMatch = false
 				}
 			} else {
@@ -1095,6 +1099,52 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 		}
 	}
 	return nil
+}
+
+// pathValueEqual compares a saved value with an expected value for an owned path.
+// Control values treat omitted display and display: "menu" as equal because
+// Open WebUI omits that default on write.
+func pathValueEqual(path string, a, b any) bool {
+	if path == OwnedControl {
+		return providers.EqualControl(a, b)
+	}
+	return equalJSON(a, b)
+}
+
+// encodeOrderedControl replaces the control map in params with a RawJSON value
+// serialized in the declared option order when this decision writes the owned
+// control. Other params (including pre-existing unmanaged controls) are left
+// untouched.
+func encodeOrderedControl(params map[string]any, d Decision) {
+	if params == nil {
+		return
+	}
+	writesControl := false
+	for _, f := range d.Fields {
+		if f.Path == OwnedControl && (f.Action == ActionCreate || f.Action == ActionUpdate) {
+			writesControl = true
+			break
+		}
+	}
+	if !writesControl {
+		return
+	}
+	controls, ok := params["model_controls"].(map[string]any)
+	if !ok {
+		return
+	}
+	raw, ok := controls[ControlKey]
+	if !ok || raw == nil {
+		return
+	}
+	ctrl := d.Control
+	if ctrl == nil || !providers.EqualControl(ctrl.ToMap(), raw) {
+		ctrl = providers.ControlFromMap(raw)
+	}
+	if ctrl == nil {
+		return
+	}
+	controls[ControlKey] = owui.RawJSON(ctrl.OrderedJSON())
 }
 
 // proveWorkerWrite checks Open WebUI's model history for a commit written by

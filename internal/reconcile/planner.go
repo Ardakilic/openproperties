@@ -25,7 +25,7 @@ func (f PlannedField) optionIDsOfDesired() []string {
 	for id := range opts {
 		ids = append(ids, id)
 	}
-	sort.SliceStable(ids, func(i, j int) bool { return optionRank(ids[i]) < optionRank(ids[j]) })
+	sort.SliceStable(ids, func(i, j int) bool { return providers.OptionRank(ids[i]) < providers.OptionRank(ids[j]) })
 	return ids
 }
 
@@ -198,11 +198,11 @@ func Plan(in Input) Decision {
 		if f.Path != OwnedControl || f.Action != ActionNone {
 			continue
 		}
-		if f.Present && !equalJSON(f.Desired, f.Current) {
+		if f.Present && !providers.EqualControl(f.Desired, f.Current) {
 			f.Action = ActionUpdate
 			f.Reason = "desired control changed"
 			var optionsChanged bool
-			if prev := controlFromAny(f.LastApplied); prev != nil {
+			if prev := providers.ControlFromMap(f.LastApplied); prev != nil {
 				newIDs := map[string]bool{}
 				for _, id := range f.optionIDsOfDesired() {
 					newIDs[id] = true
@@ -355,7 +355,7 @@ func planControl(d *Decision, in Input, desired *providers.Control, managed map[
 	lastAppliedRaw := any(nil)
 	if owned {
 		lastAppliedRaw = prev.LastApplied
-		lastApplied = controlFromAny(prev.LastApplied)
+		lastApplied = providers.ControlFromMap(prev.LastApplied)
 	}
 	if desired == nil {
 		// No desired control.
@@ -368,7 +368,7 @@ func planControl(d *Decision, in Input, desired *providers.Control, managed map[
 			}
 			return
 		}
-		if present && equalJSON(current, lastAppliedRaw) {
+		if present && providers.EqualControl(current, lastAppliedRaw) {
 			if !explicitlyUnsupported || !in.Features.ReasoningControls {
 				// Unknown/failed metadata or feature disabled: keep the last
 				// verified value; never remove on failure or when reasoning
@@ -447,7 +447,7 @@ func planControl(d *Decision, in Input, desired *providers.Control, managed map[
 		d.Reasons = append(d.Reasons, "owned control removed by operator")
 		return
 	}
-	if !equalJSON(current, lastAppliedRaw) {
+	if !providers.EqualControl(current, lastAppliedRaw) {
 		d.Fields = append(d.Fields, PlannedField{
 			Path: OwnedControl, Desired: desiredMap, Present: true, Current: current, HasCurrent: true,
 			Action: ActionConflict, Reason: "saved control differs from last applied (operator edit)",
@@ -882,62 +882,6 @@ func deepEqual(a, b any) bool {
 		return true
 	default:
 		return a == b
-	}
-}
-
-// controlFromAny reconstructs a Control from a stored map.
-func controlFromAny(v any) *providers.Control {
-	m, ok := v.(map[string]any)
-	if !ok || m == nil {
-		return nil
-	}
-	c := &providers.Control{}
-	if s, ok := m["label"].(string); ok {
-		c.Label = s
-	}
-	if s, ok := m["description"].(string); ok {
-		c.Description = s
-	}
-	opts, ok := m["options"].(map[string]any)
-	if !ok {
-		return c
-	}
-	ids := make([]string, 0, len(opts))
-	for k := range opts {
-		ids = append(ids, k)
-	}
-	// Stable canonical order: off first, then descending levels.
-	sort.SliceStable(ids, func(i, j int) bool { return optionRank(ids[i]) < optionRank(ids[j]) })
-	for _, id := range ids {
-		om, ok := opts[id].(map[string]any)
-		if !ok {
-			continue
-		}
-		label, _ := om["label"].(string)
-		params, _ := om["params"].(map[string]any)
-		c.Options = append(c.Options, providers.Option{ID: id, Label: label, Params: params})
-	}
-	return c
-}
-
-func optionRank(id string) int {
-	switch id {
-	case "off":
-		return 0
-	case "max":
-		return 1
-	case "xhigh":
-		return 2
-	case "high":
-		return 3
-	case "medium":
-		return 4
-	case "low":
-		return 5
-	case "minimal":
-		return 6
-	default:
-		return 100
 	}
 }
 

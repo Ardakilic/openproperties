@@ -91,18 +91,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Promote digest to latest if still main tip
+      - name: Promote current main tip image to latest
         run: |
           set -eu
-          tip="$(curl -fsSL \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/commits/main" | \
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')"
-          if [ "$tip" != "${{ github.sha }}" ]; then
-            echo "Newer commit $tip is main tip; not promoting ${{ github.sha }} to latest"
-            exit 0
-          fi
-          docker buildx imagetools create \
-            --tag "${IMAGE}:latest" \
-            "${IMAGE}@${{ needs.publish.outputs.digest }}"
+          resolve_tip() {
+            curl -fsSL \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/commits/main" | \
+              python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])'
+          }
+          for attempt in 1 2 3; do
+            tip="$(resolve_tip)"
+            ref="${IMAGE}:sha-${tip}"
+            digest=""
+            for wait in $(seq 1 12); do
+              if digest="$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>/dev/null)"; then
+                break
+              fi
+              echo "Image $ref not available yet (attempt $wait/12)"
+              sleep 5
+            done
+            if [ -z "$digest" ]; then
+              echo "Image $ref was not published; skipping promotion"
+              exit 0
+            fi
+            echo "Promoting $ref ($digest) to ${IMAGE}:latest"
+            docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}@${digest}"
+            new_tip="$(resolve_tip)"
+            if [ "$new_tip" = "$tip" ]; then
+              echo "Promoted latest to sha-$tip ($digest)"
+              exit 0
+            fi
+            echo "main moved from $tip to $new_tip during promotion; reconciling again"
+          done
+          echo "error: main tip kept moving during promotion" >&2
+          exit 1
