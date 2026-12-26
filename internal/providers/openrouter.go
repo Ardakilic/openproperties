@@ -16,24 +16,31 @@ func parseOpenRouter(l fieldLookup, facts *ModelFacts) {
 		}
 	}
 	raw, present := l.get("reasoning")
-	if !present {
+	if !present || raw == nil {
+		// Absent or explicitly null reasoning is an explicit provider answer:
+		// this model does not support reasoning.
 		facts.Reasoning.Supported = StatusUnsupported
-		facts.Reasoning.Source = "provider:openrouter"
-		return
-	}
-	if raw == nil {
-		facts.Reasoning.Supported = StatusUnsupported
+		facts.Reasoning.LevelsKnown = true
+		facts.Reasoning.OffKnown = true
 		facts.Reasoning.Source = "provider:openrouter"
 		return
 	}
 	rm, ok := asMap(raw)
 	if !ok {
-		facts.Reasoning.Supported = StatusUnsupported
+		// Malformed reasoning value (for example the string "unavailable"):
+		// record a transient error, not an explicit prohibition. Reconciliation
+		// retains the last verified control as stale until valid metadata returns.
+		facts.Reasoning.Supported = StatusError
+		facts.Reasoning.LevelsKnown = true
+		facts.Reasoning.OffKnown = true
 		facts.Reasoning.Source = "provider:openrouter"
+		facts.Notes = append(facts.Notes, "malformed reasoning metadata")
 		return
 	}
 	facts.Reasoning.Source = "provider:openrouter"
 	facts.Reasoning.Supported = StatusKnown
+	facts.Reasoning.LevelsKnown = true
+	facts.Reasoning.OffKnown = true
 	if b, ok := asBool(rm["mandatory"]); ok {
 		facts.Reasoning.Mandatory = &b
 	}

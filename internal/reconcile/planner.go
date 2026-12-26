@@ -11,6 +11,24 @@ import (
 	"github.com/Ardakilic/openproperties/internal/store"
 )
 
+// optionIDsOfDesired returns the option IDs of a planned control field value.
+func (f PlannedField) optionIDsOfDesired() []string {
+	m, ok := f.Desired.(map[string]any)
+	if !ok {
+		return nil
+	}
+	opts, ok := m["options"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	ids := make([]string, 0, len(opts))
+	for id := range opts {
+		ids = append(ids, id)
+	}
+	sort.SliceStable(ids, func(i, j int) bool { return optionRank(ids[i]) < optionRank(ids[j]) })
+	return ids
+}
+
 // syncControlField updates the planned control field's desired value after the
 // help text was attached to the control.
 func syncControlField(d *Decision) {
@@ -145,27 +163,51 @@ func Plan(in Input) Decision {
 	}
 	descNonEmpty := (hasDesc && strings.TrimSpace(descText) != "") || in.Facts.ProviderDescription != ""
 	descriptionAvailable := in.Features.ContextDescriptionIfEmpty && !descNonEmpty
-	helpTextOnControl := in.Features.ContextHelpOnManagedControls && capacityText != "" && !descriptionAvailable
+	// A description generated and still owned by the worker already displays the
+	// capacity, so it does not also trigger help text on the control. Existing
+	// human/provider descriptions do.
+	descOwnedUnchanged := false
+	if prevDesc, owned := d.Managed[OwnedDescription]; owned {
+		if cur, ok := getPathOrNil(in.SavedMeta(), "description"); ok && equalJSON(cur, prevDesc.LastApplied) {
+			descOwnedUnchanged = true
+		}
+	}
+	helpTextOnControl := in.Features.ContextHelpOnManagedControls && capacityText != "" && !descriptionAvailable && !descOwnedUnchanged
 
-	if helpTextOnControl {
-		if d.Control != nil {
-			d.Control.Description = capacityText
-			d.ControlHelpText = capacityText
-			syncControlField(&d)
-		} else if owned, ok := d.Managed[OwnedControl]; ok {
-			// A control whose options are unchanged can still gain the help
-			// text when the existing description blocks description writes.
-			if cur, present := getPath(in.SavedParams(), "model_controls", ControlKey); present && equalJSON(cur, owned.LastApplied) {
-				candidate := providers.CompileControlWithDescription(in.Spec, in.Facts, capacityText)
-				if candidate != nil && !equalJSON(candidate.ToMap(), owned.LastApplied) {
-					d.Control = candidate
-					d.ControlHelpText = capacityText
-					d.Fields = append(d.Fields, PlannedField{
-						Path: OwnedControl, Desired: candidate.ToMap(), Present: true, Current: cur, HasCurrent: true,
-						Action: ActionUpdate, Reason: "capacity help text changed",
-						Original: owned.Original, LastApplied: owned.LastApplied, Source: controlSource(candidate, in),
-					})
+	if helpTextOnControl && d.Control != nil {
+		d.Control.Description = capacityText
+		d.ControlHelpText = capacityText
+	}
+	if d.Control != nil {
+		// Keep each planned field's Desired in step with the final control.
+		syncControlField(&d)
+	}
+	// The final control may differ from the saved one only in generated help
+	// text (for example when a description appears or disappears). Promote an
+	// otherwise unchanged owned control to an update before counting writes.
+	for i := range d.Fields {
+		f := &d.Fields[i]
+		if f.Path != OwnedControl || f.Action != ActionNone {
+			continue
+		}
+		if f.Present && !equalJSON(f.Desired, f.Current) {
+			f.Action = ActionUpdate
+			f.Reason = "desired control changed"
+			var optionsChanged bool
+			if prev := controlFromAny(f.LastApplied); prev != nil {
+				newIDs := map[string]bool{}
+				for _, id := range f.optionIDsOfDesired() {
+					newIDs[id] = true
 				}
+				for _, id := range prev.OptionIDs() {
+					if !newIDs[id] {
+						optionsChanged = true
+						break
+					}
+				}
+			}
+			if optionsChanged {
+				d.RemovesOption = true
 			}
 		}
 	}
@@ -323,9 +365,10 @@ func planControl(d *Decision, in Input, desired *providers.Control, managed map[
 			return
 		}
 		if present && equalJSON(current, lastAppliedRaw) {
-			if !explicitlyUnsupported {
+			if !explicitlyUnsupported || !in.Features.ReasoningControls {
 				// Unknown/failed metadata or feature disabled: keep the last
-				// verified value and flag stale; never remove on failure.
+				// verified value; never remove on failure or when reasoning
+				// controls are turned off.
 				d.Fields = append(d.Fields, PlannedField{
 					Path: OwnedControl, Desired: lastAppliedRaw, Present: true, Current: current, HasCurrent: true,
 					Action: ActionNone, Reason: "desired unknown; keeping previous verified value",
@@ -603,14 +646,20 @@ func planVision(d *Decision, in Input) {
 
 func planCompaction(d *Decision, in Input, f Features) {
 	contextVal, _ := in.Facts.Context.Int()
+	if contextVal <= 0 {
+		return
+	}
 	inputLimit, ok := in.Facts.InputLimit.Int()
 	if !ok || inputLimit <= 0 {
 		inputLimit = contextVal
 	}
-	if inputLimit <= 0 {
-		return
+	// Documented formula: min(input_limit or context, context - reply_reserve -
+	// safety_margin), then capped by the configured global cap.
+	budget := contextVal - f.ReplyReserve - f.SafetyMargin
+	threshold := budget
+	if inputLimit < threshold {
+		threshold = inputLimit
 	}
-	threshold := inputLimit - f.ReplyReserve - f.SafetyMargin
 	if f.CompactionGlobalCap > 0 && threshold > f.CompactionGlobalCap {
 		threshold = f.CompactionGlobalCap
 	}
@@ -657,21 +706,55 @@ func planCompaction(d *Decision, in Input, f Features) {
 	})
 }
 
+// reasoningKeys are the request parameters that drive provider reasoning.
+var reasoningKeys = []string{"reasoning", "reasoning_effort", "thinking"}
+
+func mapHasReasoningKeys(m map[string]any) bool {
+	for _, key := range reasoningKeys {
+		if v, ok := m[key]; ok && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // hasConflictingProviderParams reports whether params contain reasoning-driving
-// keys (reasoning, reasoning_effort, thinking) or a model_controls entry other
-// than ours that could conflict.
+// keys (reasoning, reasoning_effort, thinking), directly or in custom_params,
+// or another model_controls entry whose option params drive the same provider
+// setting. Controls that drive unrelated parameters are compatible.
 func hasConflictingProviderParams(params map[string]any) bool {
 	if params == nil {
 		return false
 	}
-	for _, key := range []string{"reasoning", "reasoning_effort", "thinking"} {
-		if v, ok := params[key]; ok && v != nil {
-			return true
-		}
+	if mapHasReasoningKeys(params) {
+		return true
 	}
-	if cp, ok := params["custom_params"].(map[string]any); ok {
-		for _, key := range []string{"reasoning", "reasoning_effort", "thinking"} {
-			if v, ok := cp[key]; ok && v != nil {
+	if cp, ok := params["custom_params"].(map[string]any); ok && mapHasReasoningKeys(cp) {
+		return true
+	}
+	controls, ok := params["model_controls"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for key, ctrlRaw := range controls {
+		if key == ControlKey {
+			continue
+		}
+		ctrl, ok := ctrlRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		opts, ok := ctrl["options"].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, optRaw := range opts {
+			opt, ok := optRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			optParams, ok := opt["params"].(map[string]any)
+			if ok && mapHasReasoningKeys(optParams) {
 				return true
 			}
 		}
@@ -929,6 +1012,27 @@ func deepCopyAny(v any) any {
 	return out
 }
 
+// RefreshManaged refreshes source provenance for unchanged (ActionNone) owned
+// fields only. It never changes LastApplied, ownership or verification times,
+// so it is safe to call for decisions that performed no HTTP write, including
+// updates and withdrawals that were skipped or dry-run.
+func RefreshManaged(prev map[string]store.ManagedEntry, d Decision) map[string]store.ManagedEntry {
+	out := map[string]store.ManagedEntry{}
+	for k, v := range prev {
+		out[k] = v
+	}
+	for _, f := range d.Fields {
+		if f.Action != ActionNone {
+			continue
+		}
+		if existing, ok := out[f.Path]; ok && f.Source != "" && existing.Source != f.Source {
+			existing.Source = f.Source
+			out[f.Path] = existing
+		}
+	}
+	return out
+}
+
 // DesiredManaged builds the new managed entries after a successful write/verify.
 func DesiredManaged(prev map[string]store.ManagedEntry, d Decision, source string, verifiedAt int64) map[string]store.ManagedEntry {
 	out := map[string]store.ManagedEntry{}
@@ -1092,14 +1196,17 @@ func Summarize(decisions []Decision, dryRun bool) Summary {
 		switch d.Status {
 		case StatusSkipped:
 			s.Skipped++
-		case StatusConflict:
-			s.Conflicted++
 		case StatusStale:
 			s.Stale++
 		case StatusPartial:
 			s.Partial++
 		case StatusError:
 			s.Failed++
+		}
+		// A conflict is counted once per decision, independently of a partial
+		// status (for example a missing native meter alongside a conflict).
+		if d.Status == StatusConflict || d.Action == ActionConflict {
+			s.Conflicted++
 		}
 		if d.Action == ActionCreate {
 			s.Creates++

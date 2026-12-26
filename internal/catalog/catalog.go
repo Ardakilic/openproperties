@@ -2,6 +2,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -294,6 +295,11 @@ func parseAndValidate(data []byte) (Index, error) {
 		}
 		p := Provider{Models: make(map[string]providers.CatalogModel, len(models))}
 		for modelID, modelRaw := range models {
+			// Reject JSON null explicitly: unmarshalling null into a struct is
+			// a no-op that would silently store a zero-value model.
+			if string(bytes.TrimSpace(modelRaw)) == "null" {
+				return nil, fmt.Errorf("provider %q model %q is null", key, modelID)
+			}
 			var m providers.CatalogModel
 			if err := json.Unmarshal(modelRaw, &m); err != nil {
 				// A single malformed model entry invalidates the catalog: it

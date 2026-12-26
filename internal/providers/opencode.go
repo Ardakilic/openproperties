@@ -56,27 +56,42 @@ func parseOpenCode(l fieldLookup, facts *ModelFacts) {
 		if reasoning, ok := capMap["reasoning"].(map[string]any); ok {
 			supported, hasSupported := asBool(reasoning["supported"])
 			if hasSupported && !supported {
+				// Early rejection: the provider says reasoning is unsupported.
 				facts.Reasoning.Supported = StatusUnsupported
+				facts.Reasoning.LevelsKnown = true
+				facts.Reasoning.OffKnown = true
 				facts.Reasoning.Source = "provider:opencode"
 				return
 			}
-			if hasSupported && supported {
+			facts.Reasoning.Source = "provider:opencode"
+			if hasSupported {
 				facts.Reasoning.Supported = StatusKnown
-				facts.Reasoning.Source = "provider:opencode"
-				if efforts, ok := stringSlice(reasoning["effort"]); ok {
-					facts.Reasoning.Levels = LevelsDescending(efforts)
+			}
+			// Parse effort/toggle/default independently, even when supported is absent.
+			if efforts, ok := stringSlice(reasoning["effort"]); ok {
+				facts.Reasoning.Levels = LevelsDescending(efforts)
+				facts.Reasoning.LevelsKnown = true
+				if !hasSupported {
+					facts.Reasoning.Supported = StatusKnown
 				}
-				if toggle, ok := asBool(reasoning["toggle"]); ok {
-					facts.Reasoning.OffAllowed = toggle
+			}
+			if toggle, ok := asBool(reasoning["toggle"]); ok {
+				facts.Reasoning.OffAllowed = toggle
+				facts.Reasoning.OffKnown = true
+				if !hasSupported {
+					facts.Reasoning.Supported = StatusKnown
 				}
-				if def, ok := reasoning["default"].(map[string]any); ok {
-					if t, ok := asString(def["type"]); ok && t == "effort" {
-						if v, ok := asString(def["value"]); ok {
-							facts.Reasoning.DefaultLevel = v
-						}
+			}
+			if def, ok := reasoning["default"].(map[string]any); ok {
+				if t, ok := asString(def["type"]); ok && t == "effort" {
+					if v, ok := asString(def["value"]); ok {
+						facts.Reasoning.DefaultLevel = v
 					}
 				}
-			} else {
+			}
+			// Use catalog only for fields the provider did not supply.
+			if facts.Reasoning.Supported != StatusKnown ||
+				!facts.Reasoning.LevelsKnown || !facts.Reasoning.OffKnown {
 				facts.Reasoning.NeedsCatalog = true
 			}
 		} else {

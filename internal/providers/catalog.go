@@ -70,44 +70,95 @@ func applyCommonCatalog(facts *ModelFacts, cat CatalogModel, provider string) bo
 	return used
 }
 
-// applyCatalogReasoning fills reasoning from models.dev only when the adapter
-// signalled that the provider gave no reasoning metadata.
+// applyCatalogReasoning fills only reasoning facts the provider did not supply.
+// Provider evidence always wins: statuses other than missing/unknown are never
+// overridden, and catalog data never re-enables an explicitly prohibited field.
 func applyCatalogReasoning(facts *ModelFacts, cat CatalogModel, provider string) bool {
-	// Provider evidence always wins: never override a known answer or an
-	// explicit prohibition with catalog data.
-	if facts.Reasoning.Supported == StatusKnown || facts.Reasoning.Supported == StatusUnsupported {
+	r := &facts.Reasoning
+	if r.Supported == StatusUnsupported || r.Supported == StatusError {
+		return false
+	}
+	if r.Supported == StatusKnown && r.LevelsKnown && r.OffKnown {
 		return false
 	}
 	if cat.Reasoning == nil && len(cat.ReasoningOptions) == 0 {
 		return false
 	}
-	facts.Reasoning.NeedsCatalog = false
-	facts.Reasoning.FromCatalog = true
-	facts.Reasoning.Source = "catalog:" + provider
+	source := "catalog:" + provider
+	// Explicit negative answer from the catalog: only applies when the provider
+	// supplied no reasoning evidence at all.
 	if cat.Reasoning != nil && !*cat.Reasoning {
-		facts.Reasoning.Supported = StatusUnsupported
-		facts.Reasoning.OffAllowed = false
-		facts.Reasoning.Levels = nil
+		if r.LevelsKnown || r.OffKnown {
+			return false
+		}
+		r.Supported = StatusUnsupported
+		r.OffAllowed = false
+		r.OffKnown = true
+		r.Levels = nil
+		r.LevelsKnown = true
+		r.Source = source
+		r.FromCatalog = true
+		r.NeedsCatalog = false
 		facts.CatalogUsed = true
 		facts.CatalogProvider = provider
 		return true
 	}
+
 	var levels []string
-	off := false
+	hasEffort := false
+	hasToggle := false
 	for _, opt := range cat.ReasoningOptions {
 		switch opt.Type {
 		case "effort":
+			hasEffort = true
 			levels = append(levels, opt.Values...)
 		case "toggle":
-			off = true
+			hasToggle = true
 		}
 	}
-	facts.Reasoning.Supported = StatusKnown
-	facts.Reasoning.Levels = LevelsDescending(levels)
-	facts.Reasoning.OffAllowed = off
-	facts.CatalogUsed = true
-	facts.CatalogProvider = provider
-	return true
+
+	// A positive boolean without options only confirms support.
+	if !hasEffort && !hasToggle {
+		if cat.Reasoning != nil && *cat.Reasoning && isMissingStatus(r.Supported) {
+			r.Supported = StatusKnown
+			r.Source = source
+			r.FromCatalog = true
+			r.NeedsCatalog = false
+			facts.CatalogUsed = true
+			facts.CatalogProvider = provider
+			return true
+		}
+		return false
+	}
+
+	changed := false
+	if isMissingStatus(r.Supported) {
+		r.Supported = StatusKnown
+		r.Source = source
+		r.FromCatalog = true
+		r.NeedsCatalog = false
+		changed = true
+	}
+	if !r.LevelsKnown && hasEffort {
+		r.Levels = LevelsDescending(levels)
+		r.LevelsKnown = true
+		changed = true
+	}
+	if !r.OffKnown {
+		r.OffAllowed = hasToggle
+		r.OffKnown = true
+		changed = true
+	}
+	if changed {
+		facts.CatalogUsed = true
+		facts.CatalogProvider = provider
+	}
+	return changed
+}
+
+// isMissingStatus reports whether a status means no provider answer yet.
+func isMissingStatus(s Status) bool {
+	return s == "" || s == StatusUnknown
 }
 
 // Fact helper for modalities.

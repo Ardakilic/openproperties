@@ -248,7 +248,10 @@ unhealthy: the failure appears in logs, the run summary and `last_run_status`.
    regular user account (a newly created override is private unless `new_model_access_grants`
    is set).
 6. Clear `apply_allowlist` and set `apply_all_mapped_models: true` to enroll new models
-   automatically on the configured connections.
+   automatically on the configured connections. **Restart the existing container after
+   editing `config.yaml`** (`docker compose up -d --force-recreate model-sync` or
+   `docker compose restart model-sync`): `config.yaml` is loaded once at `serve` startup
+   and copied into the engine, so running cycles do not pick up configuration changes.
 7. Confirm the next unchanged cycle makes zero writes (`writes=0`).
 
 ## Behavior notes
@@ -284,9 +287,19 @@ unhealthy: the failure appears in logs, the run summary and `last_run_status`.
 - **Description and help text.** `meta.description` is filled only when absent/blank and
   `context_description_if_empty` is on. Text is `Context 1,048,576 tokens` or
   `Context 1,048,576 tokens · Max output 393,216 tokens` (only known parts). When a
-  description already exists (or description writes are off) and `context_help_on_managed_controls`
-  is on, the text goes in the managed control's `description` help text instead. If neither
-  field is available the limit is kept in SQLite and reported.
+  non-empty description already exists (or description writes are off) and
+  `context_help_on_managed_controls` is on, the text goes in the managed control's
+  `description` help text instead. A description that the worker generated and still owns
+  counts as the capacity display, so it does not also trigger help text. If neither field
+  is available the limit is kept in SQLite and reported.
+- **Provider reasoning details.** DeepSeek Chat Completions always offers `off`
+  (`thinking.type=disabled`) unless the provider row sets `effort.toggle: false`, because
+  DeepSeek never lists `none` in `supported_levels`. OpenRouter's `reasoning` object is
+  explicit when absent or null (no reasoning); a malformed value (for example `"unavailable"`)
+  is recorded as a transient error so an owned control is retained as `stale` rather than
+  removed. models.dev fills reasoning support, effort levels and Off availability
+  independently, only for fields the provider did not supply; explicit prohibitions and
+  provider errors are never overridden.
 - **Native context meter is separate.** The numeric context meter in the chat UI reads
   `(model.openai ?? model).context_length` from the live provider row. The worker never
   writes `meta.context_length`, and a description does **not** populate that meter. With
@@ -498,14 +511,14 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
 | A model is discovered but never changed | Prefix mismatch, model not in `apply_allowlist`, or `apply_all_mapped_models: false`, or `SYNC_MODE=dry-run` | Check `dry-run plan` log reasons and `unresolved` count; verify `connections.<key>.prefix` matches the Open WebUI Prefix ID exactly (no dot). |
 | "model has no saved record" / create is skipped | Model is a preset (`base_model_id` set), disabled, or lacked native fields | Check the reasons; only unsaved base models with an eligible owned field are created |
 | "pre-existing control preserved" / "existing description preserved" | A saved control at `catalogThinking`, reasoning-driving params (`reasoning`, `reasoning_effort`, `thinking`) or a description already existed before the worker managed it | On first encounter the worker never claims existing fields. Edit or remove the pre-existing value in Open WebUI admin if you want the worker to manage it. |
-| `conflicted` models | An operator changed or removed a value the worker owned since its last verified write | The worker preserves the operator value and reports `conflict`. To let the worker take over again, remove the worker's ownership entry from `sync.sqlite3` (see Rollback) or revert the value to the worker's last applied value. |
+| `conflicted` models | An operator changed or removed a value the worker owned since its last verified write | The worker preserves the operator value and reports `conflict`. To let the worker take over again, revert the value to the worker's last applied value (shown in `managed_json.last_applied`). Note that removing the ownership entry from `sync.sqlite3` alone does not resume management of a populated control/description: with no ownership the worker treats the existing value as pre-existing and preserves it. To adopt a different value, edit the field in the Open WebUI admin UI first. |
 | `stale` models | Provider metadata missing/failed or a previously managed model disappeared from the live list | Provider outage: last verified value is retained; missing models are marked stale only after repeated healthy polls (default 3). Check logs for the provider. |
 | Catalog errors / stale catalog | models.dev timeout, 5xx or malformed JSON | Previous validated catalog is kept and flagged stale; no per-model retries. The next cycle after TTL succeeds automatically. |
 | Native context meter missing / `partial` | DeepSeek/OpenCode/Z.ai expose context under other field names, not top-level `context_length` | Set `require_native_context_display: false` (default) if description/help text is enough; otherwise a separate read-only response transformer is required (out of scope). |
 | "max_writes_per_run reached" | More planned writes than `max_writes_per_run` (default 25) | Raise the cap or approve models in batches via `apply_allowlist`. |
 | "mass change guard" | More than half of ≥5 owned models would lose options/controls in one pass | Review provider responses; this aborts those writes to prevent mass removal. |
 | 409 `version_conflict` | Record changed between re-read and write | The worker re-reads and re-plans once; avoid concurrent bulk edits in the admin UI. |
-| New override not visible to regular users | New overrides are private unless access grants are set | Set `new_model_access_grants` or share in the admin UI. |
+| New override not visible to regular users | New overrides are private unless access grants are set | For an override that already exists, share it in the Open WebUI admin UI (or update its access grants). `new_model_access_grants` only applies to overrides created in the future, not to existing ones. |
 | Health check fails | `/data/heartbeat.json` missing or older than 5 minutes | Check container logs; make sure `/data` is writable by UID 10001. |
 
 ## Rollback
@@ -535,9 +548,13 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
    where the current Open WebUI value still equals `last_applied`, restore `original` in the
    admin UI (or via `POST /api/v1/models/model/update`): if `present` is false, remove the
    key; otherwise set the original value. Never overwrite an operator-edited value.
-4. **Created overrides:** for models created by the worker (`managed_json` contains the
-   owned paths with `original.present: false`), review the record and use **Reset** or
-   delete in the Open WebUI admin UI if you want to remove the override.
+4. **Created overrides:** do not try to identify worker-created records from
+   `managed_json` alone. `original.present: false` also appears for fields that were absent
+   on records the worker only updated, and absent managed fields say nothing about the
+   record. Use your pre-apply inventory or backup (or a saved record's creation dates) to
+   identify records the worker created, then review the record and use **Reset** or delete
+   in the Open WebUI admin UI if you want to remove the override. For all other records,
+   restore only the owned fields as described in Step 3.
 5. **Backup/restore state:** stop the container, copy `sync.sqlite3`, `catalog.json` and
    `catalog.meta.json` out of the volume, and restore them into a fresh volume. If state is
    lost, the worker falls back to first-run preservation rules and never claims existing

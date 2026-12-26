@@ -41,10 +41,6 @@ else
 fi
 
 echo "==> strict OpenSpec validation"
-if command -v openspec >/dev/null 2>&1; then
-  scripts/ci/openspec.sh
-else
-  echo "warning: openspec CLI not installed; skipping strict OpenSpec validation" >&2
-fi
+scripts/ci/openspec.sh
 
 echo "workflow check OK"

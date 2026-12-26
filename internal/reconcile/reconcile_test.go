@@ -296,7 +296,7 @@ func TestSourceChangeSameEffectiveValueNoWrite(t *testing.T) {
 	facts := openRouterFacts(t)
 	first := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
 	first.HasSaved = true
-	first.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true}
+	first.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true, Meta: map[string]any{"description": "Existing"}}
 	first.Policy = applyPolicy("or.z-ai/glm-5.3")
 	d1 := Plan(first)
 	params, meta := ApplyDecision(first.Saved, d1)
@@ -1327,4 +1327,250 @@ func mustMarshal(v any) []byte {
 		panic(err)
 	}
 	return b
+}
+
+func TestConflictCountIndependentOfPartial(t *testing.T) {
+	// A decision with StatusPartial and ActionConflict must count both once.
+	decisions := []Decision{
+		{Action: ActionConflict, Status: StatusPartial},
+		{Action: ActionConflict, Status: StatusConflict},
+		{Action: ActionUpdate, Status: StatusPartial, WriteAllowed: true},
+	}
+	s := Summarize(decisions, false)
+	if s.Conflicted != 2 {
+		t.Errorf("conflicted = %d, want 2", s.Conflicted)
+	}
+	if s.Partial != 2 {
+		t.Errorf("partial = %d, want 2", s.Partial)
+	}
+	// Planner: conflict + missing native meter keeps StatusPartial, ActionConflict.
+	row := liveFromMap(t, `{"id":"ds.deepseek-flash","context_window":1048576,"effort":{"supported_levels":["low","high","max"]}}`)
+	facts := providers.ParseLiveRow(deepSeekSpec(), row)
+	managed := map[string]store.ManagedEntry{OwnedDescription: {LastApplied: "Context 1 tokens", VerifiedAt: 1}}
+	in := baseInput(t, facts, deepSeekSpec(), "ds.deepseek-flash")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "ds.deepseek-flash", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: map[string]any{}, Meta: map[string]any{"description": "Operator changed"}}
+	in.Prev = &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash", ManagedJSON: string(mustMarshal(managed))}
+	in.Policy = applyPolicy("ds.deepseek-flash")
+	in.Features.RequireNativeContextDisplay = true
+	d := Plan(in)
+	if d.Action != ActionConflict {
+		t.Fatalf("action = %q", d.Action)
+	}
+	if d.Status != StatusPartial {
+		t.Errorf("conflict with partial must keep StatusPartial, got %q", d.Status)
+	}
+	sum := Summarize([]Decision{d}, false)
+	if sum.Conflicted != 1 || sum.Partial != 1 {
+		t.Errorf("summary = %+v, want conflicted=1 partial=1", sum)
+	}
+}
+
+func TestHelpTextChangePromotesOwnedControlToUpdate(t *testing.T) {
+	spec := openRouterSpec()
+	facts := openRouterFacts(t)
+	// Saved record has an existing description and an owned control WITHOUT help text.
+	// The worker manages description? No: owned control only. Help text should be added.
+	controlNoHelp := map[string]any{
+		"label": "Thinking", "display": "menu",
+		"options": map[string]any{
+			"max":  map[string]any{"label": "Max", "params": map[string]any{"reasoning": map[string]any{"effort": "max"}}},
+			"high": map[string]any{"label": "High", "params": map[string]any{"reasoning": map[string]any{"effort": "high"}}},
+			"low":  map[string]any{"label": "Low", "params": map[string]any{"reasoning": map[string]any{"effort": "low"}}},
+		},
+	}
+	managed := map[string]store.ManagedEntry{OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: controlNoHelp, VerifiedAt: 1}}
+	in := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: map[string]any{"model_controls": map[string]any{"catalogThinking": controlNoHelp}},
+		Meta:   map[string]any{"description": "Existing description"}}
+	in.Prev = &store.Row{Instance: "home", ConnectionKey: spec.Key, UpstreamID: "z-ai/glm-5.3", OWUIID: "or.z-ai/glm-5.3", ManagedJSON: string(mustMarshal(managed))}
+	in.Policy = applyPolicy("or.z-ai/glm-5.3")
+	d := Plan(in)
+	if d.Action != ActionUpdate {
+		t.Fatalf("help text change should promote to update, got %q fields=%+v", d.Action, d.Fields)
+	}
+	params, _ := ApplyDecision(in.Saved, d)
+	ctrl := params["model_controls"].(map[string]any)["catalogThinking"].(map[string]any)
+	if ctrl["description"] != "Context 1,048,576 tokens · Max output 943,718 tokens" {
+		t.Errorf("control description = %v", ctrl["description"])
+	}
+	// A second plan against the saved record with the help text now makes no writes.
+	in.Saved.Params = params
+	managed[OwnedControl] = store.ManagedEntry{Original: store.OriginalValue{Present: false}, LastApplied: ctrl, VerifiedAt: 2}
+	in.Prev.ManagedJSON = string(mustMarshal(managed))
+	d2 := Plan(in)
+	if d2.Action != ActionNone {
+		t.Errorf("unchanged second plan should not write, got %q fields=%+v", d2.Action, d2.Fields)
+	}
+}
+
+func TestReasoningControlsDisabledRetainsOwnedControl(t *testing.T) {
+	spec := openRouterSpec()
+	// Provider row with no reasoning key -> normally Unsupported -> removal.
+	row := liveFromMap(t, `{"id":"or.x","context_length":1000}`)
+	facts := providers.ParseLiveRow(spec, row)
+	lastApplied := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"high": map[string]any{"label": "High", "params": map[string]any{"reasoning": map[string]any{"effort": "high"}}},
+	}}
+	managed := map[string]store.ManagedEntry{OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: lastApplied, VerifiedAt: 1}}
+	in := baseInput(t, facts, spec, "or.x")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "or.x", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: map[string]any{"model_controls": map[string]any{"catalogThinking": lastApplied}},
+		Meta:   map[string]any{"description": "Existing"}}
+	in.Prev = &store.Row{Instance: "home", ConnectionKey: spec.Key, UpstreamID: "x", OWUIID: "or.x", ManagedJSON: string(mustMarshal(managed))}
+	in.Policy = applyPolicy("or.x")
+	in.Features.ReasoningControls = false
+	d := Plan(in)
+	if d.RemovesControl || d.Action == ActionUpdate {
+		t.Fatalf("reasoning_controls=false must retain control, got action=%q removes=%v", d.Action, d.RemovesControl)
+	}
+	if d.Action != ActionNone {
+		t.Errorf("action = %q", d.Action)
+	}
+	// With reasoning_controls enabled, explicit unsupported still removes.
+	in.Features.ReasoningControls = true
+	d = Plan(in)
+	if !d.RemovesControl || d.Action != ActionUpdate {
+		t.Errorf("reasoning_controls=true + unsupported should remove, got action=%q removes=%v", d.Action, d.RemovesControl)
+	}
+}
+
+func TestOtherControlsOptionParamsConflictDetection(t *testing.T) {
+	spec := openRouterSpec()
+	facts := openRouterFacts(t)
+	otherControl := func(optionParams map[string]any) map[string]any {
+		return map[string]any{
+			"model_controls": map[string]any{
+				"myControl": map[string]any{
+					"label": "Other", "display": "menu",
+					"options": map[string]any{
+						"a": map[string]any{"label": "A", "params": optionParams},
+					},
+				},
+			},
+		}
+	}
+	for _, key := range []string{"reasoning", "reasoning_effort", "thinking"} {
+		params := otherControl(map[string]any{key: map[string]any{"x": 1}})
+		in := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
+		in.HasSaved = true
+		in.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true, Params: params,
+			Meta: map[string]any{"description": "Existing"}}
+		in.Policy = applyPolicy("or.z-ai/glm-5.3")
+		d := Plan(in)
+		for _, f := range d.Fields {
+			if f.Path == OwnedControl && f.Action != ActionSkip {
+				t.Errorf("other control params with %q should block claiming, got %q", key, f.Action)
+			}
+		}
+		// Same via global defaults
+		in.Saved.Params = map[string]any{}
+		in.GlobalDefaults = params
+		d = Plan(in)
+		for _, f := range d.Fields {
+			if f.Path == OwnedControl && f.Action != ActionSkip {
+				t.Errorf("global defaults control params with %q should block claiming, got %q", key, f.Action)
+			}
+		}
+	}
+	// Unrelated control option params stay compatible: the worker manages catalogThinking.
+	in := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: otherControl(map[string]any{"temperature": 0.2}),
+		Meta:   map[string]any{"description": "Existing"}}
+	in.Policy = applyPolicy("or.z-ai/glm-5.3")
+	d := Plan(in)
+	if d.Action != ActionUpdate {
+		t.Fatalf("unrelated control should not conflict, got %q fields=%+v", d.Action, d.Fields)
+	}
+	ctrl := d.Control
+	if ctrl == nil {
+		t.Fatal("expected desired control")
+	}
+	params, _ := ApplyDecision(in.Saved, d)
+	if _, ok := params["model_controls"].(map[string]any)["myControl"]; !ok {
+		t.Error("unrelated control must be preserved")
+	}
+}
+
+func TestCompactionFormulaUsesMinOfBudgetInputAndCap(t *testing.T) {
+	spec := providers.ConnectionSpec{Key: "zen-prod", Prefix: "zen", Adapter: providers.AdapterOpenCode, Catalog: providers.CatalogOpenCode}
+	row := liveFromMap(t, `{
+		"id":"zen.x","type":"chat","limit":{"context":1000000,"input":50000,"output":1000},
+		"modalities":{"input":["text"]},
+		"capabilities":{"reasoning":{"supported":true,"effort":["high"]}},
+		"api":{"chat-completions":{}}
+	}`)
+	facts := providers.ParseLiveRow(spec, row)
+	in := Input{
+		Instance: "home", ConnectionKey: "zen-prod", UpstreamID: "x", OWUIID: "zen.x",
+		Spec: spec, Facts: facts, Now: 1, Policy: applyPolicy("zen.x"),
+		Features: Features{ReasoningControls: true, ManageCompaction: true, ReplyReserve: 32768, SafetyMargin: 8192, CompactionGlobalCap: 80000},
+	}
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "zen.x", IsActive: true, WriteAccess: boolPtr(true), HasParams: true, Meta: map[string]any{"description": "d"}}
+	d := Plan(in)
+	// budget = 1000000-32768-8192 = 959040; min(budget, input 50000) = 50000; cap 80000 -> 50000.
+	if d.Compaction == nil || *d.Compaction != 50000 {
+		t.Fatalf("compaction = %v, want 50000", d.Compaction)
+	}
+	// Context 60000: budget = 19040, input 50000 -> 19040.
+	row2 := liveFromMap(t, `{
+		"id":"zen.x","type":"chat","limit":{"context":60000,"input":50000,"output":1000},
+		"modalities":{"input":["text"]},
+		"capabilities":{"reasoning":{"supported":true,"effort":["high"]}},
+		"api":{"chat-completions":{}}
+	}`)
+	in.Facts = providers.ParseLiveRow(spec, row2)
+	d = Plan(in)
+	if d.Compaction == nil || *d.Compaction != 19040 {
+		t.Fatalf("compaction = %v, want 19040", d.Compaction)
+	}
+	// Cap lower than both: cap 10000 -> 10000.
+	in.Features.CompactionGlobalCap = 10000
+	d = Plan(in)
+	if d.Compaction == nil || *d.Compaction != 10000 {
+		t.Fatalf("compaction = %v, want 10000", d.Compaction)
+	}
+}
+
+func TestMalformedOpenRouterReasoningRetainsOwnedControlStale(t *testing.T) {
+	spec := openRouterSpec()
+	row := liveFromMap(t, `{"id":"or.x","context_length":1048576,"reasoning":"unavailable"}`)
+	facts := providers.ParseLiveRow(spec, row)
+	if facts.Reasoning.Supported != providers.StatusError {
+		t.Fatalf("malformed reasoning status = %q, want error", facts.Reasoning.Supported)
+	}
+	lastApplied := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"high": map[string]any{"label": "High", "params": map[string]any{"reasoning": map[string]any{"effort": "high"}}},
+	}}
+	managed := map[string]store.ManagedEntry{OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: lastApplied, VerifiedAt: 1}}
+	in := baseInput(t, facts, spec, "or.x")
+	in.HasSaved = true
+	in.Saved = &SavedRecord{ID: "or.x", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+		Params: map[string]any{"model_controls": map[string]any{"catalogThinking": lastApplied}},
+		Meta:   map[string]any{"description": "Existing"}}
+	in.Prev = &store.Row{Instance: "home", ConnectionKey: spec.Key, UpstreamID: "x", OWUIID: "or.x", ManagedJSON: string(mustMarshal(managed))}
+	in.Policy = applyPolicy("or.x")
+	d := Plan(in)
+	if d.RemovesControl || d.Action == ActionUpdate {
+		t.Fatalf("malformed metadata must not remove/write control: action=%q removes=%v", d.Action, d.RemovesControl)
+	}
+	if d.Status != StatusStale {
+		t.Errorf("status = %q, want stale", d.Status)
+	}
+	// Catalog must not fill an error reasoning field.
+	tr := true
+	facts = facts.ApplyCatalog(providers.CatalogModel{
+		Reasoning:        &tr,
+		ReasoningOptions: []providers.CatalogReasoningOption{{Type: "effort", Values: []string{"low", "high", "max"}}},
+	}, providers.CatalogOpenRouter)
+	if facts.Reasoning.Supported != providers.StatusError {
+		t.Errorf("catalog overrode error reasoning: %q", facts.Reasoning.Supported)
+	}
 }

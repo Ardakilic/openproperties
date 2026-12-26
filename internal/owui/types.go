@@ -86,8 +86,13 @@ func buildLiveModel(m map[string]any) LiveModel {
 	if nested, ok := m["openai"].(map[string]any); ok {
 		lm.NestedOpenAI = true
 		// Keep top-level values authoritative; nested only fills absent keys.
+		// Nested envelope keys (id, object, owned_by, ...) are metadata, not
+		// provider fields, so they are excluded just like top-level ones.
 		merged := map[string]any{}
 		for k, v := range nested {
+			if liveReservedKeys[k] {
+				continue
+			}
 			merged[k] = v
 		}
 		for k, v := range fields {

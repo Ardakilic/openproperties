@@ -8,17 +8,30 @@ cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
 
 IMAGE="${SMOKE_IMAGE:-model-sync:smoke}"
-FIXTURE_IMAGE="${SMOKE_FIXTURE_IMAGE:-ghcr.io/ardakilic/openproperties-smoke-fixture:local}"
 WORKDIR="$(mktemp -d)"
 STATE_VOLUME="model-sync-smoke-data-$$"
 CONTAINER_NAME="model-sync-smoke-$$"
 FIXTURE_CONTAINER="model-sync-fixture-$$"
+COMPOSE_DIR="$WORKDIR/compose-run"
+COMPOSE_PROJECT="model-sync-smoke-$$"
+FIXTURE_PORT=18089
 fixture_pid=""
+compose_started=0
 cleanup() {
   set +e
   if [ -n "$fixture_pid" ]; then
     kill "$fixture_pid" 2>/dev/null || true
     wait "$fixture_pid" 2>/dev/null || true
+  fi
+  # Tear down the Compose project (containers, network and named volumes) before
+  # the temporary Compose files are removed.
+  if [ "$compose_started" = "1" ] && [ -f "$COMPOSE_DIR/compose.yaml" ]; then
+    (
+      cd "$COMPOSE_DIR" || exit 0
+      MODEL_SYNC_IMAGE="$IMAGE" OWUI_URL="http://host.docker.internal:${FIXTURE_PORT}" \
+        SYNC_MODE=dry-run COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT" \
+        docker compose -f compose.yaml -f compose.smoke.yaml down --volumes --remove-orphans
+    ) >/dev/null 2>&1 || true
   fi
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   docker rm -f "$FIXTURE_CONTAINER" >/dev/null 2>&1 || true
@@ -63,7 +76,7 @@ import (
 func main() {
 	addr := os.Getenv("FIXTURE_ADDR")
 	if addr == "" {
-		addr = "127.0.0.1:18089"
+		addr = "0.0.0.0:18089"
 	}
 	logPath := os.Getenv("FIXTURE_LOG")
 	logFile, err := os.Create(logPath)
@@ -138,10 +151,12 @@ var _ = strings.TrimSpace
 EOF
 printf 'module example.com/fixture\n\ngo 1.27\n' > "$WORKDIR/fixture/go.mod"
 (cd "$WORKDIR/fixture" && go build -o fixture-server .)
-FIXTURE_ADDR="127.0.0.1:18089" FIXTURE_LOG="$WORKDIR/fixture.log" "$WORKDIR/fixture/fixture-server" >"$WORKDIR/fixture.out" 2>&1 &
+# Bind on all interfaces so containers reach the fixture through the
+# host-gateway address (host.docker.internal:host-gateway) on Linux runners too.
+FIXTURE_ADDR="0.0.0.0:${FIXTURE_PORT}" FIXTURE_LOG="$WORKDIR/fixture.log" "$WORKDIR/fixture/fixture-server" >"$WORKDIR/fixture.out" 2>&1 &
 fixture_pid=$!
 for i in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:18089/api/v1/configs/models" >/dev/null 2>&1; then break; fi
+  if curl -fsS "http://127.0.0.1:${FIXTURE_PORT}/api/v1/configs/models" >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
 # Truncate the startup probe from the request log.
@@ -152,8 +167,8 @@ mkdir -p "$WORKDIR/compose/secrets"
 printf 'dummy-owui-key\n' > "$WORKDIR/compose/secrets/owui_key"
 cp compose.yaml compose.build.yaml "$WORKDIR/compose/"
 cp config.example.yaml "$WORKDIR/compose/config.yaml"
-(cd "$WORKDIR/compose" && MODEL_SYNC_IMAGE=local/model-sync:test OWUI_URL=http://127.0.0.1:18089 docker compose -f compose.yaml config --quiet)
-(cd "$WORKDIR/compose" && MODEL_SYNC_IMAGE=local/model-sync:test OWUI_URL=http://127.0.0.1:18089 docker compose -f compose.yaml -f compose.build.yaml config --quiet)
+(cd "$WORKDIR/compose" && MODEL_SYNC_IMAGE=local/model-sync:test OWUI_URL=http://127.0.0.1:${FIXTURE_PORT} docker compose -f compose.yaml config --quiet)
+(cd "$WORKDIR/compose" && MODEL_SYNC_IMAGE=local/model-sync:test OWUI_URL=http://127.0.0.1:${FIXTURE_PORT} docker compose -f compose.yaml -f compose.build.yaml config --quiet)
 echo "compose config OK"
 
 echo "==> Run container in dry-run against fixture"
@@ -183,7 +198,7 @@ docker run -d --name "$CONTAINER_NAME" \
   -v "${STATE_VOLUME}:/data" \
   -v "$WORKDIR/config.yaml:/etc/model-sync/config.yaml:ro" \
   -v "$WORKDIR/owui_key:/run/secrets/owui_key:ro" \
-  -e OWUI_URL="http://host.docker.internal:18089" \
+  -e OWUI_URL="http://host.docker.internal:${FIXTURE_PORT}" \
   -e OWUI_KEY_FILE=/run/secrets/owui_key \
   -e SYNC_MODE=dry-run \
   "${IMAGE}" serve --config /etc/model-sync/config.yaml >/dev/null
@@ -245,7 +260,6 @@ fi
 echo "SIGTERM clean exit OK"
 
 echo "==> Real docker compose up -d dry-run flow against fixture"
-COMPOSE_DIR="$WORKDIR/compose-run"
 mkdir -p "$COMPOSE_DIR/secrets"
 cp compose.yaml "$COMPOSE_DIR/"
 cp config.example.yaml "$COMPOSE_DIR/config.yaml"
@@ -257,12 +271,13 @@ services:
       - "host.docker.internal:host-gateway"
 EOF
 : > "$WORKDIR/fixture.log"
+compose_started=1
 (
   cd "$COMPOSE_DIR"
   export MODEL_SYNC_IMAGE="$IMAGE"
-  export OWUI_URL="http://host.docker.internal:18089"
+  export OWUI_URL="http://host.docker.internal:${FIXTURE_PORT}"
   export SYNC_MODE=dry-run
-  export COMPOSE_PROJECT_NAME="model-sync-smoke-$$"
+  export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT"
   docker compose -f compose.yaml -f compose.smoke.yaml up -d model-sync >/dev/null
   cid="$(docker compose -f compose.yaml -f compose.smoke.yaml ps -q model-sync)"
   if [ -z "$cid" ]; then
@@ -311,9 +326,9 @@ EOF
     exit 1
   fi
   echo "compose SIGTERM clean exit OK"
-  docker compose -f compose.yaml -f compose.smoke.yaml rm -f model-sync >/dev/null
-  docker volume rm "model-sync-smoke-$$_model-sync-data" >/dev/null 2>&1 || true
+  docker compose -f compose.yaml -f compose.smoke.yaml down --volumes --remove-orphans >/dev/null
 )
+compose_started=0
 echo "compose dry-run flow OK"
 
 echo "==> Verify SQLite works under both architectures in containers"
@@ -330,7 +345,7 @@ for platform in linux/amd64 linux/arm64; do
     --add-host host.docker.internal:host-gateway \
     -v "$WORKDIR/config.yaml:/etc/model-sync/config.yaml:ro" \
     -v "$WORKDIR/owui_key:/run/secrets/owui_key:ro" \
-    -e OWUI_URL="http://host.docker.internal:18089" \
+    -e OWUI_URL="http://host.docker.internal:${FIXTURE_PORT}" \
     -e OWUI_KEY_FILE=/run/secrets/owui_key \
     -e SYNC_MODE=dry-run \
     "$platform_tag" run --config /etc/model-sync/config.yaml >/dev/null

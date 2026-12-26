@@ -79,7 +79,7 @@ func finishFacts(facts *ModelFacts) {
 			}
 		}
 	}
-	if facts.Reasoning.Supported == StatusKnown {
+	if len(facts.Reasoning.Levels) > 0 {
 		facts.Reasoning.Levels = LevelsDescending(facts.Reasoning.Levels)
 	}
 }
@@ -118,32 +118,42 @@ func NeedsCatalogForAdapter(adapter string, m ModelFacts) bool {
 // NeedsCatalogForAdapterWithOptions reports whether the catalog is needed,
 // ignoring reasoning metadata when reasoning controls are disabled.
 func NeedsCatalogForAdapterWithOptions(adapter string, m ModelFacts, reasoningControls bool) bool {
-	if !reasoningControls {
-		m.Reasoning.Supported = StatusKnown
-		m.Reasoning.NeedsCatalog = false
+	reasoningNeeded := false
+	if reasoningControls {
+		r := m.Reasoning
+		// Never consult the catalog for reasoning when the provider explicitly
+		// prohibited it or reported a transient error.
+		if r.Supported != StatusUnsupported && r.Supported != StatusError {
+			if r.NeedsCatalog || isMissingStatus(r.Supported) || !r.LevelsKnown || !r.OffKnown {
+				reasoningNeeded = true
+			}
+		}
 	}
 	switch adapter {
 	case AdapterOpenRouter, AdapterDeepSeek, AdapterZai:
 		return isUnknownStatus(m.Context.Status) || isUnknownStatus(m.OutputLimit.Status) ||
-			isUnknownStatus(m.InputModalities.Status) ||
-			m.Reasoning.NeedsCatalog || isUnknownStatus(m.Reasoning.Supported)
+			isUnknownStatus(m.InputModalities.Status) || reasoningNeeded
 	case AdapterOpenCode:
 		return isUnknownStatus(m.Context.Status) || isUnknownStatus(m.InputLimit.Status) ||
-			isUnknownStatus(m.OutputLimit.Status) || isUnknownStatus(m.InputModalities.Status) ||
-			m.Reasoning.NeedsCatalog || isUnknownStatus(m.Reasoning.Supported)
+			isUnknownStatus(m.OutputLimit.Status) || isUnknownStatus(m.InputModalities.Status) || reasoningNeeded
 	default:
 		return m.NeedsCatalog()
 	}
 }
 
 // ApplyCatalog fills still-unknown fields from the catalog entry.
-// Explicit provider prohibitions (unsupported) are never overridden.
+// Explicit provider prohibitions (unsupported) and provider errors are never
+// overridden; reasoning support, effort levels and Off availability are filled
+// independently so provider-supplied metadata always wins.
 func (m ModelFacts) ApplyCatalog(cat CatalogModel, provider string) ModelFacts {
-	if m.Reasoning.NeedsCatalog || m.Reasoning.Supported == StatusUnknown {
+	r := m.Reasoning
+	if r.Supported != StatusUnsupported && r.Supported != StatusError &&
+		(r.NeedsCatalog || isMissingStatus(r.Supported) || !r.LevelsKnown || !r.OffKnown) {
 		applyCatalogReasoning(&m, cat, provider)
 	}
 	applyCommonCatalog(&m, cat, provider)
-	m.Reasoning.Levels = LevelsDescending(m.Reasoning.Levels)
+	// Recompute derived facts (vision from catalog modalities, reasoning level order).
+	finishFacts(&m)
 	return m
 }
 

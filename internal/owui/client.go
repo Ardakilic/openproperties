@@ -244,13 +244,13 @@ func (c *Client) sanitize(msg string) string {
 	return msg
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
+func (c *Client) do(ctx context.Context, method, path string, body any, out any) ([]byte, error) {
 	var payload []byte
 	if body != nil {
 		var err error
 		payload, err = json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("encode request %s %s: %w", method, path, err)
+			return nil, fmt.Errorf("encode request %s %s: %w", method, path, err)
 		}
 	}
 	maxAttempts := c.maxAttempts
@@ -261,7 +261,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(payload))
 		if err != nil {
-			return &Error{Kind: KindClient, Method: method, Path: path, Message: "invalid request"}
+			return nil, &Error{Kind: KindClient, Method: method, Path: path, Message: "invalid request"}
 		}
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("Accept", "application/json")
@@ -271,12 +271,12 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return &Error{Kind: KindNetwork, Method: method, Path: path, Message: "request canceled", Attempts: attempt}
+				return nil, &Error{Kind: KindNetwork, Method: method, Path: path, Message: "request canceled", Attempts: attempt}
 			}
 			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt}
 			if attempt < maxAttempts {
 				if serr := c.sleep(ctx, c.backoff(attempt)); serr != nil {
-					return lastErr
+					return nil, lastErr
 				}
 			}
 			continue
@@ -287,7 +287,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: "read response: " + c.sanitize(readErr.Error()), Attempts: attempt}
 			if attempt < maxAttempts {
 				if serr := c.sleep(ctx, c.backoff(attempt)); serr != nil {
-					return lastErr
+					return nil, lastErr
 				}
 			}
 			continue
@@ -298,16 +298,16 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 				dec := json.NewDecoder(bytes.NewReader(data))
 				dec.UseNumber()
 				if err := dec.Decode(out); err != nil {
-					return &Error{Kind: KindDecode, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt}
+					return data, &Error{Kind: KindDecode, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt}
 				}
 			}
-			return nil
+			return data, nil
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			return &Error{Kind: KindPermission, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindPermission, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
 		case resp.StatusCode == http.StatusConflict:
-			return &Error{Kind: KindConflict, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindConflict, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
 		case resp.StatusCode == http.StatusNotFound:
-			return &Error{Kind: KindNotFound, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindNotFound, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), c.now())
 			lastErr = &Error{Kind: KindUpstream, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), RetryAfter: retryAfter, Attempts: attempt}
@@ -317,35 +317,38 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 					wait = retryAfter
 				}
 				if serr := c.sleep(ctx, wait); serr != nil {
-					return lastErr
+					return nil, lastErr
 				}
 			}
 			continue
 		default:
-			return &Error{Kind: KindClient, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindClient, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
 		}
 	}
-	return lastErr
+	return nil, lastErr
 }
 
-// ListLive calls GET /api/models?refresh=true.
+// ListLive calls GET /api/models?refresh=true. An empty or whitespace-only body
+// is a malformed discovery response, not an empty inventory.
 func (c *Client) ListLive(ctx context.Context) ([]LiveModel, error) {
-	var resp struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/models?refresh=true", nil, &resp); err != nil {
-		return nil, err
-	}
-	return DecodeLiveModels(resp.Data)
+	return c.listModels(ctx, "/api/models?refresh=true")
 }
 
 // ListPublic calls GET /api/models without refreshing provider caches.
 func (c *Client) ListPublic(ctx context.Context) ([]LiveModel, error) {
+	return c.listModels(ctx, "/api/models")
+}
+
+func (c *Client) listModels(ctx context.Context, path string) ([]LiveModel, error) {
 	var resp struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/api/models", nil, &resp); err != nil {
+	data, err := c.do(ctx, http.MethodGet, path, nil, &resp)
+	if err != nil {
 		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, &Error{Kind: KindDecode, Status: http.StatusOK, Method: http.MethodGet, Path: path, Message: "empty response body"}
 	}
 	return DecodeLiveModels(resp.Data)
 }
@@ -353,7 +356,7 @@ func (c *Client) ListPublic(ctx context.Context) ([]LiveModel, error) {
 // ListSaved calls GET /api/v1/models/all.
 func (c *Client) ListSaved(ctx context.Context) ([]SavedModel, error) {
 	var raw []json.RawMessage
-	if err := c.do(ctx, http.MethodGet, "/api/v1/models/all", nil, &raw); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, "/api/v1/models/all", nil, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]SavedModel, 0, len(raw))
@@ -371,7 +374,7 @@ func (c *Client) ListSaved(ctx context.Context) ([]SavedModel, error) {
 func (c *Client) GetSaved(ctx context.Context, id string) (*SavedModel, error) {
 	path := "/api/v1/models/model?id=" + url.QueryEscape(id)
 	var raw json.RawMessage
-	if err := c.do(ctx, http.MethodGet, path, nil, &raw); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &raw); err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -387,7 +390,7 @@ func (c *Client) GetSaved(ctx context.Context, id string) (*SavedModel, error) {
 // CreateModel calls POST /api/v1/models/create.
 func (c *Client) CreateModel(ctx context.Context, form ModelForm) (*SavedModel, error) {
 	var raw json.RawMessage
-	if err := c.do(ctx, http.MethodPost, "/api/v1/models/create", form, &raw); err != nil {
+	if _, err := c.do(ctx, http.MethodPost, "/api/v1/models/create", form, &raw); err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -403,7 +406,7 @@ func (c *Client) CreateModel(ctx context.Context, form ModelForm) (*SavedModel, 
 // UpdateModel calls POST /api/v1/models/model/update.
 func (c *Client) UpdateModel(ctx context.Context, form ModelForm) (*SavedModel, error) {
 	var raw json.RawMessage
-	if err := c.do(ctx, http.MethodPost, "/api/v1/models/model/update", form, &raw); err != nil {
+	if _, err := c.do(ctx, http.MethodPost, "/api/v1/models/model/update", form, &raw); err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -419,7 +422,7 @@ func (c *Client) UpdateModel(ctx context.Context, form ModelForm) (*SavedModel, 
 // GetModelsConfig calls GET /api/v1/configs/models.
 func (c *Client) GetModelsConfig(ctx context.Context) (*ModelsConfig, error) {
 	var raw map[string]json.RawMessage
-	if err := c.do(ctx, http.MethodGet, "/api/v1/configs/models", nil, &raw); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, "/api/v1/configs/models", nil, &raw); err != nil {
 		return nil, err
 	}
 	cfg := &ModelsConfig{}
@@ -439,7 +442,7 @@ func (c *Client) ListConnectionModels(ctx context.Context, urlIdx int) ([]map[st
 	var resp struct {
 		Data []map[string]any `json:"data"`
 	}
-	if err := c.do(ctx, http.MethodGet, path, nil, &resp); err != nil {
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Data, nil

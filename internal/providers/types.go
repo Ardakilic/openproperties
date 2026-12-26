@@ -101,7 +101,9 @@ type Reasoning struct {
 	Supported      Status
 	Source         string
 	OffAllowed     bool
+	OffKnown       bool
 	Levels         []string
+	LevelsKnown    bool
 	DefaultLevel   string
 	DefaultEnabled *bool
 	Mandatory      *bool

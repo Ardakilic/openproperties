@@ -606,3 +606,49 @@ func TestSaveMetaFailureAfter200RollsBack(t *testing.T) {
 		t.Error("in-memory catalog should roll back when metadata write fails")
 	}
 }
+
+func TestNullModelEntryRejectedAndOldCatalogPreserved(t *testing.T) {
+	var mode atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if mode.Load() == 0 {
+			_, _ = w.Write([]byte(sampleCatalog))
+			return
+		}
+		_, _ = w.Write([]byte(`{"zai":{"models":{"glm-5.3":null}}}`))
+	})
+	dir := t.TempDir()
+	clk := &testClock{now: time.Unix(1_800_000_000, 0)}
+	c, _ := New(Options{StateDir: dir, URL: srv.URL, TTL: 24 * time.Hour, Now: clk.Now})
+	c.BeginCycle()
+	if err := c.Ensure(context.Background(), true); err != nil {
+		t.Fatalf("initial fetch: %v", err)
+	}
+	before, err := os.ReadFile(c.CatalogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode.Store(1)
+	clk.Advance(25 * time.Hour)
+	c.BeginCycle()
+	err = c.Ensure(context.Background(), true)
+	if err == nil {
+		t.Fatal("null model entry must be rejected")
+	}
+	if !strings.Contains(err.Error(), "is null") {
+		t.Errorf("error = %v", err)
+	}
+	if !c.Stale() {
+		t.Error("catalog should be flagged stale")
+	}
+	m, ok := c.Lookup("zai", "glm-5.3")
+	if !ok || m.Limit.Context != 1000000 {
+		t.Errorf("previous index not preserved: %+v %v", m, ok)
+	}
+	after, err := os.ReadFile(c.CatalogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Error("previous catalog file must not be replaced on validation failure")
+	}
+}

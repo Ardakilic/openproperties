@@ -188,11 +188,15 @@ func TestOpenRouterSupportedEffortsNullAndOmitted(t *testing.T) {
 	if facts.Reasoning.Supported != StatusUnsupported {
 		t.Errorf("null reasoning should be unsupported, got %q", facts.Reasoning.Supported)
 	}
-	// reasoning wrong type -> unsupported
-	row = liveFromMap(map[string]any{"id": "or.x", "reasoning": "yes"})
+	// reasoning wrong type (e.g. "unavailable") -> error, not unsupported, so
+	// reconciliation retains the last verified control as stale.
+	row = liveFromMap(map[string]any{"id": "or.x", "reasoning": "unavailable"})
 	facts = ParseLiveRow(spec, row)
-	if facts.Reasoning.Supported != StatusUnsupported {
-		t.Errorf("string reasoning should be unsupported, got %q", facts.Reasoning.Supported)
+	if facts.Reasoning.Supported != StatusError {
+		t.Errorf("malformed reasoning should be error, got %q", facts.Reasoning.Supported)
+	}
+	if !strings.Contains(strings.Join(facts.Notes, ";"), "malformed reasoning") {
+		t.Errorf("expected malformed reasoning note, got %v", facts.Notes)
 	}
 }
 
@@ -216,11 +220,14 @@ func TestDeepSeekChatCompletions(t *testing.T) {
 	if ctrl == nil {
 		t.Fatal("expected control")
 	}
-	if ids := strings.Join(ctrl.OptionIDs(), ","); ids != "max,high,low" {
+	if ids := strings.Join(ctrl.OptionIDs(), ","); ids != "off,max,high,low" {
 		t.Errorf("ids = %q", ids)
 	}
-	if !jsonEqual(ctrl.Options[2].Params, map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "low"}) {
-		t.Errorf("low params = %v", ctrl.Options[2].Params)
+	if !jsonEqual(ctrl.Options[0].Params, map[string]any{"thinking": map[string]any{"type": "disabled"}}) {
+		t.Errorf("off params = %v", ctrl.Options[0].Params)
+	}
+	if !jsonEqual(ctrl.Options[3].Params, map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "low"}) {
+		t.Errorf("low params = %v", ctrl.Options[3].Params)
 	}
 }
 
@@ -1055,5 +1062,175 @@ func TestNeedsCatalogForAdapterWithOptions(t *testing.T) {
 	}
 	if !NeedsCatalogForAdapter("unknown-adapter", ModelFacts{}) {
 		t.Error("unknown adapter fallback should need catalog for empty facts")
+	}
+}
+
+func TestProviderLevelsWithCatalogToggleAndViceVersa(t *testing.T) {
+	spec := ConnectionSpec{Key: "zen-prod", Prefix: "zen", Adapter: AdapterOpenCode, Catalog: CatalogOpenCode}
+	// Provider supplies effort only; catalog supplies toggle.
+	row := liveFromMap(map[string]any{
+		"id": "zen.x", "type": "chat",
+		"limit":        map[string]any{"context": 1000000, "output": 131072},
+		"capabilities": map[string]any{"reasoning": map[string]any{"supported": true, "effort": []any{"low", "high"}}},
+		"api":          map[string]any{"chat-completions": map[string]any{}},
+	})
+	facts := ParseLiveRow(spec, row)
+	if !facts.Reasoning.LevelsKnown || facts.Reasoning.OffKnown {
+		t.Fatalf("expected levels known and off unknown: %+v", facts.Reasoning)
+	}
+	cat := CatalogModel{
+		Reasoning:  boolPtr(true),
+		Modalities: &CatalogModalities{Input: []string{"text", "image"}, Output: []string{"text"}},
+		ReasoningOptions: []CatalogReasoningOption{
+			{Type: "toggle"}, {Type: "effort", Values: []string{"max", "low", "high"}},
+		},
+	}
+	facts = facts.ApplyCatalog(cat, CatalogOpenCode)
+	if strings.Join(facts.Reasoning.Levels, ",") != "high,low" {
+		t.Errorf("provider levels must win over catalog: %v", facts.Reasoning.Levels)
+	}
+	if !facts.Reasoning.OffAllowed || !facts.Reasoning.OffKnown {
+		t.Errorf("off should be filled from catalog: %+v", facts.Reasoning)
+	}
+	// Vision derived from catalog modalities too (adapter.finishFacts called after ApplyCatalog).
+	if !facts.VisionKnown || !facts.VisionSupported {
+		t.Errorf("catalog modalities should update vision facts: %+v", facts)
+	}
+
+	// Provider supplies toggle only; catalog supplies efforts.
+	row = liveFromMap(map[string]any{
+		"id": "zen.y", "type": "chat",
+		"limit":        map[string]any{"context": 1000000, "output": 131072},
+		"capabilities": map[string]any{"reasoning": map[string]any{"toggle": true}},
+		"api":          map[string]any{"chat-completions": map[string]any{}},
+	})
+	facts = ParseLiveRow(spec, row)
+	if facts.Reasoning.OffKnown != true || facts.Reasoning.LevelsKnown {
+		t.Fatalf("expected toggle known, levels unknown: %+v", facts.Reasoning)
+	}
+	facts = facts.ApplyCatalog(cat, CatalogOpenCode)
+	if !facts.Reasoning.OffAllowed {
+		t.Error("provider toggle must be preserved")
+	}
+	if strings.Join(facts.Reasoning.Levels, ",") != "max,high,low" {
+		t.Errorf("catalog levels should fill: %v", facts.Reasoning.Levels)
+	}
+	ctrl := CompileControl(spec, facts)
+	if ctrl == nil || strings.Join(ctrl.OptionIDs(), ",") != "off,max,high,low" {
+		t.Errorf("control = %+v", ctrl)
+	}
+
+	// Provider supplies supported=true only -> catalog fills both levels and toggle.
+	row = liveFromMap(map[string]any{
+		"id": "zen.z", "type": "chat",
+		"limit":        map[string]any{"context": 1000000, "output": 131072},
+		"capabilities": map[string]any{"reasoning": map[string]any{"supported": true}},
+		"api":          map[string]any{"chat-completions": map[string]any{}},
+	})
+	facts = ParseLiveRow(spec, row)
+	facts = facts.ApplyCatalog(cat, CatalogOpenCode)
+	if !facts.Reasoning.OffAllowed || strings.Join(facts.Reasoning.Levels, ",") != "max,high,low" {
+		t.Errorf("catalog should fill both: %+v", facts.Reasoning)
+	}
+
+	// supported=false is an early rejection, catalog never fills.
+	row = liveFromMap(map[string]any{
+		"id": "zen.no", "type": "chat",
+		"limit":        map[string]any{"context": 1000000, "output": 131072},
+		"capabilities": map[string]any{"reasoning": map[string]any{"supported": false, "toggle": true}},
+		"api":          map[string]any{"chat-completions": map[string]any{}},
+	})
+	facts = ParseLiveRow(spec, row)
+	if facts.Reasoning.Supported != StatusUnsupported {
+		t.Fatalf("supported=false should be unsupported")
+	}
+	facts = facts.ApplyCatalog(cat, CatalogOpenCode)
+	if facts.Reasoning.Supported != StatusUnsupported || len(facts.Reasoning.Levels) != 0 || facts.Reasoning.OffAllowed {
+		t.Errorf("catalog must not override explicit prohibition: %+v", facts.Reasoning)
+	}
+}
+
+func TestDeepSeekOffForcedToggleFalse(t *testing.T) {
+	spec := ConnectionSpec{Key: "ds-prod", Prefix: "ds", Adapter: AdapterDeepSeek, Catalog: CatalogDeepSeek}
+	// Explicit toggle=false -> forced thinking, no Off.
+	row := liveFromMap(map[string]any{
+		"id": "ds.forced", "context_window": 1048576,
+		"effort": map[string]any{"supported_levels": []any{"low", "high", "max"}, "default_level": "high", "toggle": false},
+	})
+	facts := ParseLiveRow(spec, row)
+	if facts.Reasoning.OffAllowed {
+		t.Error("effort.toggle=false should forbid Off")
+	}
+	ctrl := CompileControl(spec, facts)
+	if ctrl == nil || strings.Join(ctrl.OptionIDs(), ",") != "max,high,low" {
+		t.Errorf("forced control = %+v", ctrl)
+	}
+	// Default (no toggle field) allows Off even when none is absent from levels.
+	row = liveFromMap(map[string]any{
+		"id": "ds.deepseek-flash", "context_window": 1048576,
+		"effort": map[string]any{"supported_levels": []any{"low", "high", "max"}},
+	})
+	facts = ParseLiveRow(spec, row)
+	if !facts.Reasoning.OffAllowed {
+		t.Error("DeepSeek Chat Completions default should allow Off independently of supported_levels")
+	}
+	ctrl = CompileControl(spec, facts)
+	if ctrl == nil || strings.Join(ctrl.OptionIDs(), ",") != "off,max,high,low" {
+		t.Errorf("default control = %+v", ctrl)
+	}
+}
+
+func TestCatalogFillsMissingOnlyAndPreservesError(t *testing.T) {
+	// Status error must never be overridden by catalog.
+	facts := ModelFacts{Reasoning: Reasoning{Supported: StatusError, LevelsKnown: true, OffKnown: true}}
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: boolPtr(true), ReasoningOptions: []CatalogReasoningOption{{Type: "effort", Values: []string{"low", "high"}}}}, "openrouter")
+	if facts.Reasoning.Supported != StatusError || len(facts.Reasoning.Levels) != 0 {
+		t.Errorf("error status must be preserved: %+v", facts.Reasoning)
+	}
+	// Provider gives levels and off known; catalog doesn't change them.
+	facts = ModelFacts{Reasoning: Reasoning{Supported: StatusKnown, Levels: []string{"high"}, LevelsKnown: true, OffAllowed: false, OffKnown: true}}
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: boolPtr(true), ReasoningOptions: []CatalogReasoningOption{{Type: "toggle"}, {Type: "effort", Values: []string{"low", "high", "max"}}}}, "openrouter")
+	if strings.Join(facts.Reasoning.Levels, ",") != "high" || facts.Reasoning.OffAllowed {
+		t.Errorf("provider values must win: %+v", facts.Reasoning)
+	}
+	// Reasoning=false from catalog applies only when no provider evidence exists.
+	facts = ModelFacts{Reasoning: Reasoning{Supported: StatusUnknown}}
+	tr := false
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: &tr}, "zai")
+	if facts.Reasoning.Supported != StatusUnsupported {
+		t.Errorf("catalog reasoning=false should mark unsupported: %+v", facts.Reasoning)
+	}
+	// If provider supplied levels, catalog reasoning=false must not override.
+	facts = ModelFacts{Reasoning: Reasoning{Supported: StatusUnknown, Levels: []string{"high"}, LevelsKnown: true}}
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: &tr}, "zai")
+	if facts.Reasoning.Supported == StatusUnsupported {
+		t.Errorf("catalog negative must not override provider effort evidence: %+v", facts.Reasoning)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestOpenRouterOmittedEffortsNotFilledByCatalog(t *testing.T) {
+	spec := ConnectionSpec{Key: "or-prod", Prefix: "or", Adapter: AdapterOpenRouter, Catalog: CatalogOpenRouter}
+	row := liveFromMap(map[string]any{
+		"id":        "or.z-ai/glm-5.3",
+		"reasoning": map[string]any{"mandatory": true},
+	})
+	facts := ParseLiveRow(spec, row)
+	if !facts.Reasoning.OmittedEfforts {
+		t.Errorf("omitted supported_efforts should be flagged: %+v", facts.Reasoning)
+	}
+	if ctrl := CompileControl(spec, facts); ctrl != nil {
+		t.Fatalf("omitted efforts should produce no control before catalog, got %+v", ctrl)
+	}
+	facts = facts.ApplyCatalog(CatalogModel{
+		Reasoning:        boolPtr(true),
+		ReasoningOptions: []CatalogReasoningOption{{Type: "toggle"}, {Type: "effort", Values: []string{"low", "high", "max"}}},
+	}, CatalogOpenRouter)
+	if len(facts.Reasoning.Levels) != 0 || facts.Reasoning.OffAllowed {
+		t.Errorf("catalog must not add options when OpenRouter omits supported_efforts: %+v", facts.Reasoning)
+	}
+	if ctrl := CompileControl(spec, facts); ctrl != nil {
+		t.Errorf("omitted efforts must still produce no control, got %+v", ctrl)
 	}
 }

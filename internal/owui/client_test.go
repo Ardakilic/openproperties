@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -747,15 +748,56 @@ func TestErrorHelpersAndKinds(t *testing.T) {
 }
 
 func TestEmptyModeAndWhitespaceBody(t *testing.T) {
+	// Empty or whitespace-only inventory bodies are malformed, not an empty inventory.
+	for _, body := range []string{"", "   \n\t "} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(body))
+		}))
+		c, _ := New(srv.URL, "k", noSleep())
+		rows, err := c.ListLive(context.Background())
+		if err == nil {
+			t.Errorf("body %q: expected an error, got rows=%v", body, rows)
+		}
+		if rows != nil {
+			t.Errorf("body %q: expected nil rows on error, got %v", body, rows)
+		}
+		var e *Error
+		if !errors.As(err, &e) || e.Kind != KindDecode {
+			t.Errorf("body %q: expected decode error, got %v", body, err)
+		}
+		srv.Close()
+	}
+	// Explicit empty inventory is accepted.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte("   "))
+		_, _ = w.Write([]byte(`{"data":[]}`))
 	}))
 	defer srv.Close()
 	c, _ := New(srv.URL, "k", noSleep())
 	rows, err := c.ListLive(context.Background())
 	if err != nil || len(rows) != 0 {
-		t.Errorf("whitespace body: %v %v", rows, err)
+		t.Errorf("explicit empty inventory: %v %v", rows, err)
+	}
+	// Public list rejects an empty body too.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer emptySrv.Close()
+	c2, _ := New(emptySrv.URL, "k", noSleep())
+	if _, err := c2.ListPublic(context.Background()); err == nil {
+		t.Error("ListPublic with empty body should error")
+	}
+	// No-content write responses are still accepted.
+	writeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	}))
+	defer writeSrv.Close()
+	c3, _ := New(writeSrv.URL, "k", noSleep())
+	if _, err := c3.UpdateModel(context.Background(), ModelForm{ID: "x", Name: "x"}); err != nil {
+		t.Errorf("no-content update response should be accepted: %v", err)
+	}
+	if _, err := c3.CreateModel(context.Background(), ModelForm{ID: "x", Name: "x"}); err != nil {
+		t.Errorf("no-content create response should be accepted: %v", err)
 	}
 }
 
@@ -832,5 +874,46 @@ func TestNetworkErrorRetryThenSuccess(t *testing.T) {
 	}
 	if sleeps[0] != 10*time.Millisecond || sleeps[1] != 20*time.Millisecond || sleeps[2] != 40*time.Millisecond {
 		t.Errorf("backoff sleeps = %v", sleeps)
+	}
+}
+
+func TestNestedEnvelopeKeysExcludedFromProviderFields(t *testing.T) {
+	raw := `{
+		"id":"or.z-ai/glm-5.3",
+		"openai":{
+			"id":"z-ai/glm-5.3","object":"model","owned_by":"openrouter","created":123,
+			"context_length":1048576,
+			"name":"nested name",
+			"architecture":{"input_modalities":["text"]}
+		}
+	}`
+	rows, err := DecodeLiveModels([]json.RawMessage{json.RawMessage(raw)})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("decode: %v", err)
+	}
+	pf := rows[0].ProviderFields
+	for _, reserved := range []string{"id", "object", "owned_by", "created", "name"} {
+		if _, ok := pf[reserved]; ok {
+			t.Errorf("reserved key %q must not be merged into ProviderFields", reserved)
+		}
+	}
+	if v, ok := pf["context_length"]; !ok || v == nil {
+		t.Error("nested provider metadata context_length should be preserved")
+	}
+	if _, ok := pf["architecture"]; !ok {
+		t.Error("nested provider metadata architecture should be preserved")
+	}
+	// Top-level still wins over nested metadata.
+	raw2 := `{"id":"or.x","context_length":2,"openai":{"context_length":1,"top_provider":{"max_completion_tokens":5}}}`
+	rows, err = DecodeLiveModels([]json.RawMessage{json.RawMessage(raw2)})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("decode: %v", err)
+	}
+	v, ok := rows[0].ProviderValue("context_length")
+	if !ok || fmt.Sprint(v) != "2" {
+		t.Errorf("top-level should win, got %v", v)
+	}
+	if _, ok := rows[0].ProviderFields["top_provider"]; !ok {
+		t.Error("nested-only metadata should still be merged")
 	}
 }

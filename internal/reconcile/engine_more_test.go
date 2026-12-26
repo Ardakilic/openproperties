@@ -2,9 +2,11 @@ package reconcile
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -256,7 +258,7 @@ func TestEngineSourceChangeRefreshesProvenanceWithoutWrite(t *testing.T) {
 	}
 	h.fake.setLive(row)
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	catJSON := `{"deepseek":{"models":{"deepseek-flash":{"limit":{"context":1048576,"output":393216},"modalities":{"input":["text"],"output":["text"]},"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high","max"]}]}}}}`
+	catJSON := `{"deepseek":{"models":{"deepseek-flash":{"limit":{"context":1048576,"output":393216},"modalities":{"input":["text"],"output":["text"]},"reasoning":true,"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","max"]}]}}}}`
 	catSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(catJSON))
 	}))
@@ -600,5 +602,497 @@ func TestEngineDryRunOnExistingStatePreservesOwnershipAndStatus(t *testing.T) {
 	}
 	if after.Status != store.StatusSynced {
 		t.Errorf("unchanged dry run over synced state should keep synced, got %q", after.Status)
+	}
+}
+
+func TestEngineExtraListFetchedOncePerURLIdx(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	// Two live rows on the same connection/urlIdx with no provider fields.
+	h.fake.setLive(
+		map[string]any{"id": "or.a", "name": "or.a", "owned_by": "openai", "urlIdx": 0},
+		map[string]any{"id": "or.b", "name": "or.b", "owned_by": "openai", "urlIdx": 0},
+	)
+	h.fake.setSaved("or.a", savedOverride("or.a", map[string]any{}, map[string]any{"description": "d"}))
+	h.fake.setSaved("or.b", savedOverride("or.b", map[string]any{}, map[string]any{"description": "d"}))
+	origHandler := h.fake.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/openai/models/") {
+			h.fake.mu.Lock()
+			h.fake.requests = append(h.fake.requests, requestLog{Method: r.Method, Path: r.URL.Path})
+			h.fake.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+				map[string]any{
+					"id": "a", "context_length": 1048576,
+					"architecture": map[string]any{"input_modalities": []any{"text"}},
+					"reasoning":    map[string]any{"mandatory": true, "supported_efforts": []any{"max", "high"}, "default_effort": "max"},
+				},
+				map[string]any{
+					"id": "b", "context_length": 1048576,
+					"architecture": map[string]any{"input_modalities": []any{"text"}},
+					"reasoning":    map[string]any{"mandatory": true, "supported_efforts": []any{"max", "high"}, "default_effort": "max"},
+				},
+			}})
+			return
+		}
+		origHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	h.client, _ = owui.New(srv.URL, "test-key",
+		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
+		owui.WithMaxAttempts(1),
+	)
+	e := h.engine("apply", nil, true)
+	e.Opts.ExtraListConnections = []string{"or-prod"}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	count := 0
+	for _, r := range h.fake.allRequests() {
+		if r.Path == "/openai/models/0" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("ListConnectionModels called %d times for urlIdx 0, want 1", count)
+	}
+	// Both models enriched and written.
+	for _, id := range []string{"or.a", "or.b"} {
+		if ctrl := controlOf(t, h.fake.savedCopy(id)); ctrl == nil {
+			t.Errorf("model %s was not enriched/written", id)
+		}
+	}
+}
+
+func TestEngineExtraListDoesNotAddUnknownModels(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(map[string]any{"id": "or.a", "name": "or.a", "owned_by": "openai", "urlIdx": 0})
+	h.fake.setSaved("or.a", savedOverride("or.a", map[string]any{}, map[string]any{"description": "d"}))
+	origHandler := h.fake.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/openai/models/") {
+			h.fake.mu.Lock()
+			h.fake.requests = append(h.fake.requests, requestLog{Method: r.Method, Path: r.URL.Path})
+			h.fake.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+				map[string]any{"id": "not-in-live", "context_length": 99},
+			}})
+			return
+		}
+		origHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	h.client, _ = owui.New(srv.URL, "test-key",
+		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
+		owui.WithMaxAttempts(1),
+	)
+	e := h.engine("apply", nil, true)
+	e.Opts.ExtraListConnections = []string{"or-prod"}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	if h.fake.savedCopy("or.not-in-live") != nil {
+		t.Error("extra list must not create models absent from the live inventory")
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("unknown upstream row must not write: %+v", h.fake.writes())
+	}
+}
+
+func TestEngineMissingOwnedRecordDoesNotCreate(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	// First apply creates an owned record.
+	e := h.engine("apply", nil, true)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	// Now the saved record disappears before the pre-write re-read.
+	// Force a desired change by changing provider levels, and remove the record
+	// right before the pre-write GET.
+	live := dsLive("deepseek-flash")
+	live["effort"] = map[string]any{"supported_levels": []any{"low", "high"}}
+	h.fake.setLive(live)
+	h.fake.resetRequests()
+	e.Client = &removeOnGetSavedClient{reconcileAPIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	if creates := h.fake.requestsFor(http.MethodPost, "/api/v1/models/create"); len(creates) != 0 {
+		t.Errorf("missing record for owned model must not create, got %d creates", len(creates))
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("missing record for owned model must not write: %+v", h.fake.writes())
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.ManagedJSON == "{}" {
+		t.Error("ownership must be preserved")
+	}
+}
+
+type removeOnGetSavedClient struct {
+	reconcileAPIClient
+	fake *fakeOWUI
+	id   string
+	done bool
+}
+
+func (c *removeOnGetSavedClient) GetSaved(ctx context.Context, id string) (*owui.SavedModel, error) {
+	if id == c.id && !c.done {
+		c.done = true
+		c.fake.setSaved(id, nil)
+	}
+	return c.reconcileAPIClient.GetSaved(ctx, id)
+}
+
+func TestEngineUnownedLiveModelStillCreates(t *testing.T) {
+	// Initial creation for an unowned live model remains supported (covered by
+	// TestEngineCreateOverrideAndAccessGrants); verify a 404 pre-read does not block it.
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	e := h.engine("apply", nil, true)
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	if len(h.fake.requestsFor(http.MethodPost, "/api/v1/models/create")) != 1 {
+		t.Errorf("expected initial create")
+	}
+}
+
+func TestEngineRecoveryWithdrawalRemovesOwnership(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	// Provider now supplies its own description so the planner does not refill
+	// the withdrawn generated description.
+	liveWithDesc := dsLive("deepseek-flash")
+	liveWithDesc["description"] = "Provider description"
+	h.fake.setLive(liveWithDesc)
+	// Simulate a pending withdrawal that was applied remotely (description removed)
+	// but not finalized in SQLite.
+	rec := h.fake.savedCopy("ds.deepseek-flash")
+	delete(rec["meta"].(map[string]any), "description")
+	h.fake.setSaved("ds.deepseek-flash", rec)
+	row, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	_ = h.store.Close()
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(h.stateDir, store.DBFile)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, "UPDATE model_state SET pending_json = ? WHERE owui_id = ?",
+		`{"op":"update","intended":{"meta.description":null},"prior":{"meta.description":{"present":true,"value":"Context 1,048,576 tokens · Max output 393,216 tokens"}},"started_at":1}`,
+		"ds.deepseek-flash"); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+	h.store, err = store.Open(h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restart engine so recovery runs.
+	h.restart()
+	e2 := h.engine("apply", nil, true)
+	res := e2.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.PendingJSON != nil {
+		t.Errorf("pending should be cleared")
+	}
+	managed, _ := store.ParseManaged(got.ManagedJSON)
+	if _, owned := managed[OwnedDescription]; owned {
+		t.Errorf("withdrawn field ownership should be removed: %+v", managed)
+	}
+	if _, owned := managed[OwnedControl]; !owned {
+		t.Errorf("other ownership should remain: %+v", managed)
+	}
+	_ = row
+}
+
+func TestEngineRecoveryUpdatesExistingEntryPreservingOriginal(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	// Seed ownership for control with original value and old last_applied.
+	managed := map[string]store.ManagedEntry{
+		OwnedControl: {
+			Original:    store.OriginalValue{Present: true, Value: map[string]any{"label": "Original"}},
+			LastApplied: map[string]any{"label": "Old"},
+			Source:      "provider:deepseek",
+			VerifiedAt:  1,
+		},
+	}
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash",
+		map[string]any{"model_controls": map[string]any{"catalogThinking": map[string]any{"label": "New"}}},
+		map[string]any{"description": "Existing"}))
+	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
+		ObservedJSON: "{}", ManagedJSON: string(mustMarshal(managed)), Status: store.StatusPending, LastSeenAt: 1, LastCheckedAt: 1}
+	if err := h.store.BeginPending(ctx, row, store.PendingWrite{
+		Op:        "update",
+		Intended:  map[string]any{OwnedControl: map[string]any{"label": "New"}},
+		Prior:     map[string]any{OwnedControl: map[string]any{"present": false, "value": nil}},
+		StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	e := h.engine("apply", nil, true)
+	if err := e.recoverPending(ctx, h.now); err != nil {
+		t.Fatalf("recoverPending: %v", err)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	parsed, _ := store.ParseManaged(got.ManagedJSON)
+	entry := parsed[OwnedControl]
+	if !equalJSON(entry.LastApplied, map[string]any{"label": "New"}) {
+		t.Errorf("LastApplied should be updated to intended: %+v", entry)
+	}
+	if entry.VerifiedAt != h.now {
+		t.Errorf("VerifiedAt should be updated: %+v", entry)
+	}
+	if !entry.Original.Present || !equalJSON(entry.Original.Value, map[string]any{"label": "Original"}) {
+		t.Errorf("Original must be preserved: %+v", entry.Original)
+	}
+}
+
+func TestEngineReadbackFailurePersistsErrorAndKeepsPending(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	e.Client = &failReadbackClient{reconcileAPIClient: e.Client}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.Status != store.StatusError {
+		t.Errorf("status = %q, want error", got.Status)
+	}
+	if got.PendingJSON == nil {
+		t.Errorf("pending_json must be retained after readback failure")
+	}
+	if got.LastError == nil || !strings.Contains(*got.LastError, "readback failed") {
+		t.Errorf("last_error = %v", got.LastError)
+	}
+}
+
+type failReadbackClient struct {
+	reconcileAPIClient
+	updates int
+}
+
+func (c *failReadbackClient) UpdateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
+	c.updates++
+	return c.reconcileAPIClient.UpdateModel(ctx, form)
+}
+
+func (c *failReadbackClient) CreateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
+	c.updates++
+	return c.reconcileAPIClient.CreateModel(ctx, form)
+}
+
+func (c *failReadbackClient) GetSaved(ctx context.Context, id string) (*owui.SavedModel, error) {
+	if c.updates > 0 {
+		return nil, &owui.Error{Kind: owui.KindNetwork, Method: "GET", Path: "/api/v1/models/model", Message: "connection reset"}
+	}
+	return c.reconcileAPIClient.GetSaved(ctx, id)
+}
+
+func TestEnginePreWriteErrorUpsertsObservationWithoutRow(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	// No saved record -> create path, no state row exists yet.
+	// Make CreateModel fail with a non-permission error; the run error handler
+	// must upsert an error row.
+	e := h.engine("apply", nil, true)
+	e.Client = &failCreateClient{reconcileAPIClient: e.Client}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, err := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if err != nil || got == nil {
+		t.Fatalf("expected an error observation row, got %v %v", got, err)
+	}
+	if got.Status != store.StatusError {
+		t.Errorf("status = %q, want error", got.Status)
+	}
+	if got.LastError == nil || *got.LastError == "" {
+		t.Errorf("last_error missing")
+	}
+	if got.LastCheckedAt != h.now {
+		t.Errorf("last_checked_at = %d, want %d", got.LastCheckedAt, h.now)
+	}
+}
+
+type failCreateClient struct{ reconcileAPIClient }
+
+func (c *failCreateClient) CreateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
+	return nil, &owui.Error{Kind: owui.KindNetwork, Method: "POST", Path: "/api/v1/models/create", Message: "connection reset"}
+}
+
+func TestEnginePreCreateConflictUpsertsRow(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	// No saved record at ListSaved; record appears before create -> conflict,
+	// and the state row must exist even though none existed before.
+	e := h.engine("apply", nil, true)
+	e.Client = &appearingClient{APIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("must not write over appeared record")
+	}
+	got, err := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if err != nil || got == nil {
+		t.Fatalf("expected conflict observation row, got %v %v", got, err)
+	}
+	if got.Status != store.StatusConflict {
+		t.Errorf("status = %q, want conflict", got.Status)
+	}
+}
+
+func TestEngineMissingModelsCountedInSummary(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	e.Opts.MinStalePolls = 1
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	// Model disappears from live list.
+	h.fake.liveEmpty = true
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	if res.Summary.Stale < 1 {
+		t.Errorf("missing model marked stale should be counted in summary: %+v", res.Summary)
+	}
+	if len(h.fake.writes()) != 1 {
+		t.Errorf("trackMissing must not trigger writes: %d", len(h.fake.writes()))
+	}
+}
+
+func TestEngineNonWriteUpdateDoesNotModifyManaged(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", []string{"ds.deepseek-flash"}, false)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	before, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	beforeVerified := *before.LastVerifiedAt
+	// Restrict the allowlist to another ID so planned updates are not written.
+	e.Opts.ApplyAllowlist = []string{"other.model"}
+	// Provider changes levels, but model is not allowlisted -> planned update not written.
+	live := dsLive("deepseek-flash")
+	live["effort"] = map[string]any{"supported_levels": []any{"low", "high"}}
+	h.fake.setLive(live)
+	h.fake.resetRequests()
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("not allowlisted must not write")
+	}
+	after, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if after.ManagedJSON != before.ManagedJSON {
+		t.Errorf("non-written update must not change managed_json:\\nbefore=%s\\nafter=%s", before.ManagedJSON, after.ManagedJSON)
+	}
+	if after.LastVerifiedAt == nil || *after.LastVerifiedAt != beforeVerified {
+		t.Errorf("verification timestamp must be preserved: before=%d after=%v", beforeVerified, after.LastVerifiedAt)
+	}
+}
+
+func TestRefreshManagedOnlyUpdatesUnchangedFields(t *testing.T) {
+	prev := map[string]store.ManagedEntry{
+		OwnedControl:     {Original: store.OriginalValue{Present: false}, LastApplied: "c1", Source: "catalog:x", VerifiedAt: 10},
+		OwnedDescription: {Original: store.OriginalValue{Present: false}, LastApplied: "d1", Source: "generated", VerifiedAt: 11},
+	}
+	d := Decision{Fields: []PlannedField{
+		{Path: OwnedControl, Action: ActionNone, Source: "provider:x"},
+		{Path: OwnedDescription, Action: ActionUpdate, Source: "provider", Desired: nil},
+	}}
+	out := RefreshManaged(prev, d)
+	if out[OwnedControl].Source != "provider:x" || out[OwnedControl].LastApplied != "c1" || out[OwnedControl].VerifiedAt != 10 {
+		t.Errorf("unchanged field source should refresh only: %+v", out[OwnedControl])
+	}
+	if out[OwnedDescription] != prev[OwnedDescription] {
+		t.Errorf("non-none field must be untouched: %+v", out[OwnedDescription])
+	}
+}
+
+func TestEngineNonWriteWithdrawalDoesNotModifyManaged(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
+	e := h.engine("apply", []string{"ds.deepseek-flash"}, false)
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run1: %s", res.ExitReason)
+	}
+	before, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	beforeVerified := *before.LastVerifiedAt
+	beforeSavedDesc := h.fake.savedCopy("ds.deepseek-flash")["meta"].(map[string]any)["description"]
+	// Provider now supplies a description -> the planner wants to withdraw the
+	// generated one. The model is no longer allowlisted, so no write may happen
+	// and managed_json must stay byte-for-byte identical.
+	live := dsLive("deepseek-flash")
+	live["description"] = "Provider description"
+	h.fake.setLive(live)
+	e.Opts.ApplyAllowlist = []string{"other.model"}
+	h.fake.resetRequests()
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("not allowlisted must not write: %+v", h.fake.writes())
+	}
+	after, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if after.ManagedJSON != before.ManagedJSON {
+		t.Errorf("non-written withdrawal must not change managed_json:\nbefore=%s\nafter=%s", before.ManagedJSON, after.ManagedJSON)
+	}
+	if after.LastVerifiedAt == nil || *after.LastVerifiedAt != beforeVerified {
+		t.Errorf("verification timestamp must be preserved")
+	}
+	if got := h.fake.savedCopy("ds.deepseek-flash")["meta"].(map[string]any)["description"]; got != beforeSavedDesc {
+		t.Errorf("saved description must not be modified without a write: got %v, want %v", got, beforeSavedDesc)
 	}
 }

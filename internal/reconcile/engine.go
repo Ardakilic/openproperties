@@ -270,7 +270,7 @@ func (e *Engine) Run(ctx context.Context) RunResult {
 	// Track previously owned models that disappeared from the live inventory.
 	// Never delete or disable saved records; mark stale only after repeated
 	// healthy confirmation.
-	e.trackMissing(ctx, mapped, decisions, now)
+	missingStale := e.trackMissing(ctx, mapped, decisions, now)
 
 	// 7. Mass-change guard: abort writes that would remove options/controls.
 	if ShouldAbortMassChange(decisions, policy) {
@@ -312,6 +312,7 @@ func (e *Engine) Run(ctx context.Context) RunResult {
 		sum.Discovered = len(live)
 		sum.Matched = len(mapped.Matched)
 		sum.Unresolved = countUnresolved(decisions)
+		sum.Stale += missingStale
 		res.Summary = sum
 		res.Decisions = decisions
 		log.Info("run summary", "summary", res.Summary.String())
@@ -345,7 +346,8 @@ func (e *Engine) Run(ctx context.Context) RunResult {
 			}
 			d.Status = StatusError
 			d.Action = ActionSkip
-			_ = e.Store.SetStatus(ctx, e.Opts.Instance, d.ConnectionKey, d.UpstreamID, StatusError, strPtr(truncate(err.Error(), 200)), e.now().Unix())
+			errText := truncate(err.Error(), 200)
+			e.persistOutcome(ctx, d, p.facts, e.now().Unix(), StatusError, &errText)
 			continue
 		}
 		if wrote {
@@ -364,6 +366,7 @@ func (e *Engine) Run(ctx context.Context) RunResult {
 	sum.Discovered = len(live)
 	sum.Matched = len(mapped.Matched)
 	sum.Unresolved = countUnresolved(decisions)
+	sum.Stale += missingStale
 	res.Summary = sum
 	res.Decisions = decisions
 	log.Info("run summary", "summary", res.Summary.String())
@@ -495,6 +498,23 @@ func (e *Engine) persistNonWrite(ctx context.Context, d *Decision, facts provide
 	}
 }
 
+// persistOutcome upserts an observation row with the given status and error,
+// creating the row if it does not exist. It never changes managed_json and
+// never clears pending_json.
+func (e *Engine) persistOutcome(ctx context.Context, d *Decision, facts providers.ModelFacts, now int64, status string, lastError *string) {
+	if e.Store == nil {
+		return
+	}
+	obs := buildObservedJSON(*d, facts, now)
+	row := &store.Row{
+		Instance: e.Opts.Instance, ConnectionKey: d.ConnectionKey, UpstreamID: d.UpstreamID, OWUIID: d.OWUIID,
+		ObservedJSON: obs, Status: status, LastSeenAt: now, LastCheckedAt: now, LastError: lastError,
+	}
+	if err := e.Store.UpsertObserved(ctx, row); err != nil {
+		e.logger().Warn("state persist failed", "model", d.OWUIID, "error", err)
+	}
+}
+
 // buildObservedJSON builds the per-field observation map stored in observed_json.
 func buildObservedJSON(d Decision, facts providers.ModelFacts, now int64) string {
 	obs := map[string]any{
@@ -555,7 +575,7 @@ func (e *Engine) refreshProvenance(ctx context.Context, d *Decision, now int64) 
 		return
 	}
 	prevJSON, _ := json.Marshal(d.Managed)
-	updated := DesiredManaged(d.Managed, *d, "", now)
+	updated := RefreshManaged(d.Managed, *d)
 	newJSON, _ := json.Marshal(updated)
 	if string(prevJSON) == string(newJSON) {
 		return
@@ -593,7 +613,7 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 			d.Action = ActionSkip
 			d.Status = StatusConflict
 			d.Reasons = append(d.Reasons, "record appeared before create; preserved")
-			_ = e.Store.SetStatus(ctx, e.Opts.Instance, d.ConnectionKey, d.UpstreamID, StatusConflict, nil, now)
+			e.persistOutcome(ctx, d, facts, now, StatusConflict, nil)
 			log.Info("create skipped: record now exists", "model", d.OWUIID)
 			return false, nil
 		}
@@ -603,8 +623,28 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 	}
 	if d.Action == ActionUpdate {
 		if fresh == nil {
-			// Record disappeared since inventory: treat as create if desired original absent.
-			d.Action = ActionCreate
+			// The saved record disappeared after the inventory read. Never turn
+			// an owned update into a create: re-plan against the absent record
+			// so the planner's ownership checks decide (conflict for owned
+			// fields; initial creation stays possible for unowned live models).
+			replan := e.replanWith(ctx, d, facts, nil, matched, now)
+			*d = replan
+			if d.Action == ActionCreate && len(d.Managed) > 0 {
+				d.Action = ActionSkip
+				d.Status = StatusConflict
+				d.Reasons = append(d.Reasons, "owned record missing on re-read; preserved")
+			}
+			if d.Action != ActionUpdate && d.Action != ActionCreate {
+				e.persistNonWrite(ctx, d, facts, now, nil)
+				log.Info("record missing on pre-write read; re-planned", "model", d.OWUIID, "action", d.Action, "status", d.Status)
+				return false, nil
+			}
+			if d.Action == ActionCreate {
+				// Unowned live model: proceed with initial creation below.
+				saved = nil
+			} else {
+				return false, nil
+			}
 		} else {
 			if !fresh.CanWrite() || !fresh.HasCompleteParams() {
 				return false, fmt.Errorf("record %s lacks write_access or params", d.OWUIID)
@@ -746,6 +786,8 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 	after, err := e.Client.GetSaved(ctx, d.OWUIID)
 	if err != nil {
 		log.Warn("readback failed; leaving pending for recovery", "model", d.OWUIID, "error", err)
+		errText := truncate("readback failed: "+err.Error(), 200)
+		_ = e.Store.SetStatus(ctx, e.Opts.Instance, d.ConnectionKey, d.UpstreamID, StatusError, &errText, now)
 		d.Status = StatusError
 		return false, nil
 	}
@@ -944,6 +986,13 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 		priorMatch := true
 		for path, want := range p.Intended {
 			cur, ok := readPath(remote, path)
+			if want == nil {
+				// An intended withdrawal means the field must be absent.
+				if ok {
+					intendedMatch = false
+				}
+				continue
+			}
 			if !ok || !equalJSON(cur, want) {
 				intendedMatch = false
 			}
@@ -970,17 +1019,30 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 				managed = map[string]store.ManagedEntry{}
 			}
 			for path, val := range p.Intended {
-				if _, exists := managed[path]; !exists {
-					var orig store.OriginalValue
-					if priorRaw, ok := p.Prior[path]; ok {
-						if pm, ok := priorRaw.(map[string]any); ok {
-							orig.Present, _ = pm["present"].(bool)
-							orig.Value = pm["value"]
-						}
+				if val == nil {
+					// Recovered withdrawal: mirror DesiredManaged by removing
+					// the ownership entry for the withdrawn field.
+					delete(managed, path)
+					continue
+				}
+				existing, exists := managed[path]
+				var orig store.OriginalValue
+				source := "recovered"
+				if exists {
+					orig = existing.Original
+					if existing.Source != "" {
+						source = existing.Source
 					}
-					managed[path] = store.ManagedEntry{
-						Original: orig, LastApplied: val, Source: "recovered", VerifiedAt: now,
+				} else if priorRaw, ok := p.Prior[path]; ok {
+					if pm, ok := priorRaw.(map[string]any); ok {
+						orig.Present, _ = pm["present"].(bool)
+						orig.Value = pm["value"]
 					}
+				}
+				// Update LastApplied and verification metadata for every
+				// recovered intended value, including existing entries.
+				managed[path] = store.ManagedEntry{
+					Original: orig, LastApplied: val, Source: source, VerifiedAt: now,
 				}
 			}
 			if err := e.Store.FinalizeManaged(ctx, row.Instance, row.ConnectionKey, row.UpstreamID, managed, store.StatusSynced, now, nil); err != nil {
@@ -1019,9 +1081,11 @@ func readPath(m *owui.SavedModel, path string) (any, bool) {
 }
 
 // enrichExtraListConnections performs the optional GET /openai/models/{url_idx}
-// for connection keys listed in extra_list_connections and merges raw
-// upstream rows (matched by exact upstream ID) into live rows whose provider
-// fields are incomplete. It never adds new IDs.
+// for connection keys listed in extra_list_connections. The bulk response is
+// fetched and indexed once per urlIdx per cycle, then reused for every
+// eligible live row; raw upstream rows are matched by exact upstream ID and
+// only enrich rows already present in the live inventory, so enrichment can
+// never add models.
 func (e *Engine) enrichExtraListConnections(ctx context.Context, live []owui.LiveModel) []owui.LiveModel {
 	if len(e.Opts.ExtraListConnections) == 0 {
 		return live
@@ -1035,6 +1099,31 @@ func (e *Engine) enrichExtraListConnections(ctx context.Context, live []owui.Liv
 		specs = append(specs, providers.ConnectionSpec{Key: key, Prefix: c.Prefix, Adapter: c.Adapter, Catalog: c.Catalog})
 	}
 	log := e.logger()
+	// Cache per urlIdx within this cycle: index[urlIdx][upstreamID] = raw row.
+	indexByURL := map[int]map[string]map[string]any{}
+	failedByURL := map[int]error{}
+	fetch := func(urlIdx int) (map[string]map[string]any, error) {
+		if idx, ok := indexByURL[urlIdx]; ok {
+			return idx, nil
+		}
+		if err, ok := failedByURL[urlIdx]; ok {
+			return nil, err
+		}
+		raw, err := e.Client.ListConnectionModels(ctx, urlIdx)
+		if err != nil {
+			failedByURL[urlIdx] = err
+			return nil, err
+		}
+		idx := make(map[string]map[string]any, len(raw))
+		for _, item := range raw {
+			id, _ := item["id"].(string)
+			if id != "" {
+				idx[id] = item
+			}
+		}
+		indexByURL[urlIdx] = idx
+		return idx, nil
+	}
 	out := make([]owui.LiveModel, 0, len(live))
 	for _, row := range live {
 		var matched *providers.ConnectionSpec
@@ -1053,30 +1142,28 @@ func (e *Engine) enrichExtraListConnections(ctx context.Context, live []owui.Liv
 			continue
 		}
 		upstreamID, _ := providers.StripPrefix(row.ID, matched.Prefix)
-		raw, err := e.Client.ListConnectionModels(ctx, row.URLIdx)
+		idx, err := fetch(row.URLIdx)
 		if err != nil {
 			log.Warn("extra list connection failed", "connection", matched.Key, "urlIdx", row.URLIdx, "error", err)
 			out = append(out, row)
 			continue
 		}
-		for _, item := range raw {
-			id, _ := item["id"].(string)
-			if id != upstreamID {
-				continue
-			}
-			merged := map[string]any{}
-			for k, v := range row.Raw {
+		item, ok := idx[upstreamID]
+		if !ok {
+			out = append(out, row)
+			continue
+		}
+		merged := map[string]any{}
+		for k, v := range row.Raw {
+			merged[k] = v
+		}
+		for k, v := range item {
+			if _, exists := merged[k]; !exists {
 				merged[k] = v
 			}
-			for k, v := range item {
-				if _, exists := merged[k]; !exists {
-					merged[k] = v
-				}
-			}
-			if rows, err := owui.DecodeLiveModels([]json.RawMessage{mustJSON(merged)}); err == nil && len(rows) == 1 {
-				row = rows[0]
-			}
-			break
+		}
+		if rows, err := owui.DecodeLiveModels([]json.RawMessage{mustJSON(merged)}); err == nil && len(rows) == 1 {
+			row = rows[0]
 		}
 		out = append(out, row)
 	}
@@ -1097,9 +1184,10 @@ func mustJSON(v any) json.RawMessage {
 
 // trackMissing marks previously owned models that are absent from the live list
 // as stale after MinStalePolls healthy polls. Saved records are never deleted.
-func (e *Engine) trackMissing(ctx context.Context, mapped providers.MapResult, decisions []Decision, now int64) {
+// It returns the number of rows reported stale in this cycle.
+func (e *Engine) trackMissing(ctx context.Context, mapped providers.MapResult, decisions []Decision, now int64) int {
 	if e.Store == nil {
-		return
+		return 0
 	}
 	presentRoute := map[string]bool{}
 	presentID := map[string]bool{}
@@ -1113,12 +1201,13 @@ func (e *Engine) trackMissing(ctx context.Context, mapped providers.MapResult, d
 	}
 	rows, err := e.Store.ListAll(ctx)
 	if err != nil {
-		return
+		return 0
 	}
 	minPolls := e.Opts.MinStalePolls
 	if minPolls <= 0 {
 		minPolls = 3
 	}
+	staleCount := 0
 	for _, row := range rows {
 		if row.Instance != e.Opts.Instance {
 			continue
@@ -1138,12 +1227,16 @@ func (e *Engine) trackMissing(ctx context.Context, mapped providers.MapResult, d
 				missing = int(n) + 1
 			}
 		}
+		if obs == nil {
+			obs = map[string]any{}
+		}
 		obs["missing_polls"] = missing
 		obs["native_context_length"] = false
 		encoded, _ := json.Marshal(obs)
 		status := row.Status
 		if missing >= minPolls {
 			status = store.StatusStale
+			staleCount++
 			e.logger().Warn("owned model missing from provider list; retained and marked stale", "model", row.OWUIID, "missing_polls", missing)
 		}
 		row.ObservedJSON = string(encoded)
@@ -1153,6 +1246,7 @@ func (e *Engine) trackMissing(ctx context.Context, mapped providers.MapResult, d
 			e.logger().Warn("state persist failed", "model", row.OWUIID, "error", err)
 		}
 	}
+	return staleCount
 }
 
 func truncate(s string, max int) string {

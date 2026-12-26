@@ -17,13 +17,16 @@ func parseDeepSeek(l fieldLookup, facts *ModelFacts) {
 			facts.Reasoning.Supported = StatusKnown
 			facts.Reasoning.Source = "provider:deepseek"
 			facts.Reasoning.Levels = LevelsDescending(levels)
-			hasNone := false
-			for _, lv := range levels {
-				if lv == "none" {
-					hasNone = true
-				}
+			facts.Reasoning.LevelsKnown = true
+			// Chat Completions supports thinking.type disabled independently of the
+			// effort list (DeepSeek docs: none is never listed in supported_levels).
+			// An explicit effort.toggle=false signals a forced-thinking model.
+			off := true
+			if toggle, ok := asBool(effort["toggle"]); ok {
+				off = toggle
 			}
-			facts.Reasoning.OffAllowed = hasNone
+			facts.Reasoning.OffAllowed = off
+			facts.Reasoning.OffKnown = true
 			if def, ok := asString(effort["default_level"]); ok {
 				facts.Reasoning.DefaultLevel = def
 			}

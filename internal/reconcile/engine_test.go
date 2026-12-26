@@ -704,7 +704,7 @@ func TestEnginePilotApplyThenUnchangedSecondRunZeroWrites(t *testing.T) {
 	if ctrl == nil {
 		t.Fatal("control not written")
 	}
-	if ids := optionIDs(ctrl); strings.Join(ids, ",") != "max,high,low" {
+	if ids := optionIDs(ctrl); strings.Join(ids, ",") != "off,max,high,low" {
 		t.Errorf("options = %v", ids)
 	}
 	if ctrl["default"] != nil {
@@ -859,11 +859,14 @@ func TestEngineCrashAfterRemoteSuccessBeforeSQLiteCommit(t *testing.T) {
 	// remote update succeeded but before finalize.
 	now := h.now
 	ctx := context.Background()
-	desired := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
-		"max":  map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
-		"high": map[string]any{"label": "High", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "high"}},
-		"low":  map[string]any{"label": "Low", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "low"}},
-	}}
+	desired := map[string]any{"label": "Thinking", "display": "menu",
+		"description": "Context 1,048,576 tokens · Max output 393,216 tokens",
+		"options": map[string]any{
+			"off":  map[string]any{"label": "Off", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}},
+			"max":  map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
+			"high": map[string]any{"label": "High", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "high"}},
+			"low":  map[string]any{"label": "Low", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "low"}},
+		}}
 	// Apply the same update to the fake remote (via client) as the crashed run did.
 	rec := h.fake.savedCopy("ds.deepseek-flash")
 	rec["params"].(map[string]any)["model_controls"] = map[string]any{"catalogThinking": desired}
