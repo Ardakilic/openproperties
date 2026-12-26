@@ -102,6 +102,7 @@ jobs:
               python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])'
           }
           for attempt in 1 2 3; do
+            echo "Promotion attempt ${attempt}/3"
             tip="$(resolve_tip)"
             ref="${IMAGE}:sha-${tip}"
             digest=""
