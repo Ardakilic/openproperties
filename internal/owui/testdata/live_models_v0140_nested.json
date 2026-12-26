@@ -1,0 +1,22 @@
+{
+  "data": [
+    {
+      "id": "or.z-ai/glm-5.3",
+      "name": "or.Z.ai: GLM 5.3",
+      "object": "model",
+      "created": 1787086655,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 0,
+      "openai": {
+        "id": "z-ai/glm-5.3",
+        "name": "Z.ai: GLM 5.3",
+        "context_length": 1048576,
+        "architecture": {"modality": "text->text", "input_modalities": ["text"], "output_modalities": ["text"]},
+        "top_provider": {"context_length": 1048576, "max_completion_tokens": 943718},
+        "reasoning": {"mandatory": true, "default_enabled": true, "supported_efforts": ["max", "high", "low"], "default_effort": "max"}
+      }
+    }
+  ]
+}

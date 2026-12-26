@@ -1,0 +1,10 @@
+{
+  "id": "text-embedding-4",
+  "object": "model",
+  "owned_by": "opencode",
+  "name": "Text Embedding 4",
+  "type": "embedding",
+  "modalities": {"input": ["text"], "output": ["embedding"]},
+  "limit": {"context": 8192, "output": 0},
+  "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}}
+}

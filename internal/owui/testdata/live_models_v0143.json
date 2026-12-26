@@ -1,0 +1,122 @@
+{
+  "data": [
+    {
+      "id": "or.z-ai/glm-5.3",
+      "name": "or.Z.ai: GLM 5.3",
+      "object": "model",
+      "created": 1787086655,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 0,
+      "context_length": 1048576,
+      "architecture": {"modality": "text->text", "input_modalities": ["text"], "output_modalities": ["text"]},
+      "top_provider": {"context_length": 1048576, "max_completion_tokens": 943718, "is_moderated": false},
+      "reasoning": {"mandatory": true, "default_enabled": true, "supported_efforts": ["max", "high", "low"], "default_effort": "max"},
+      "info": {
+        "id": "or.z-ai/glm-5.3",
+        "name": "or.Z.ai: GLM 5.3",
+        "params": {"temperature": 0.7},
+        "meta": {"description": "Sanitized live override"}
+      }
+    },
+    {
+      "id": "or.deepseek/deepseek-v4.1-flash",
+      "name": "or.DeepSeek V4.1 Flash",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 0,
+      "context_length": 1048576,
+      "architecture": {"modality": "text+image->text", "input_modalities": ["text", "image"], "output_modalities": ["text"]},
+      "top_provider": {"context_length": 1048576, "max_completion_tokens": 943718, "is_moderated": false},
+      "reasoning": {"mandatory": false, "default_enabled": true, "supported_efforts": ["max", "high", "low", "none"], "default_effort": "high"}
+    },
+    {
+      "id": "zen.glm-5.3",
+      "name": "zen.GLM-5.3",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 1,
+      "type": "chat",
+      "recommended_api": "chat-completions",
+      "modalities": {"input": ["text"], "output": ["text"]},
+      "capabilities": {
+        "tools": {"supported": true},
+        "reasoning": {"supported": true, "effort": ["low", "high", "max"]}
+      },
+      "limit": {"context": 1000000, "output": 131072},
+      "api": {
+        "chat-completions": {
+          "base_url": "https://opencode.ai/inference/openai/v1",
+          "capabilities": {"system_updates": true}
+        }
+      }
+    },
+    {
+      "id": "ds.deepseek-flash",
+      "name": "ds.deepseek-flash",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 2,
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"}
+    },
+    {
+      "id": "zai.glm-5.3",
+      "name": "zai.glm-5.3",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 3
+    },
+    {
+      "id": "xx.unknown-model",
+      "name": "xx.unknown-model",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "connection_type": "external",
+      "provider": "",
+      "urlIdx": 4
+    },
+    {
+      "id": "tether.personal-model",
+      "name": "Personal model",
+      "object": "model",
+      "created": 1798310509,
+      "owned_by": "openai",
+      "owner_id": "user-1",
+      "base_url": "tether://abc"
+    },
+    {
+      "id": "router-model",
+      "name": "Router model",
+      "object": "model",
+      "created": 0,
+      "owned_by": "router",
+      "router": true
+    },
+    {
+      "id": "pipe-model",
+      "name": "Pipe model",
+      "object": "model",
+      "created": 0,
+      "owned_by": "openai",
+      "pipe": {"type": "pipe"}
+    }
+  ]
+}

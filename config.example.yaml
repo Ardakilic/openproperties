@@ -1,0 +1,21 @@
+instance: home
+state_dir: /data
+poll_interval: 1h
+catalog_ttl: 24h
+max_writes_per_run: 25
+extra_list_connections: []
+connections:
+  or-prod: {prefix: or, catalog: openrouter, adapter: openrouter}
+  zen-prod: {prefix: zen, catalog: opencode, adapter: opencode}
+  ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
+  zai-prod: {prefix: zai, catalog: zai, adapter: zai}
+apply_allowlist: ["ds.deepseek-flash"]
+apply_all_mapped_models: false
+new_model_access_grants: []
+features:
+  reasoning_controls: true
+  context_description_if_empty: true
+  context_help_on_managed_controls: true
+  require_native_context_display: false
+  manage_vision: false
+  manage_compaction: false

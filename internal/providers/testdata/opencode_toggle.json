@@ -1,0 +1,17 @@
+{
+  "id": "deepseek-v4.1-flash",
+  "object": "model",
+  "created": 1798310509,
+  "owned_by": "opencode",
+  "name": "DeepSeek V4.1 Flash",
+  "type": "chat",
+  "modalities": {"input": ["text", "image/png", "image/jpeg"], "output": ["text"]},
+  "capabilities": {
+    "tools": {"supported": true},
+    "reasoning": {"supported": true, "toggle": true, "effort": ["low", "high", "max"], "default": {"type": "effort", "value": "high"}}
+  },
+  "limit": {"context": 1000000, "input": 900000, "output": 384000},
+  "api": {
+    "chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}
+  }
+}

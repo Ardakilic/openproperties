@@ -1,0 +1,76 @@
+{
+  "zai": {
+    "models": {
+      "glm-5.3": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      },
+      "glm-5.3-flash": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text", "image", "video", "pdf"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      },
+      "glm-5.4": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text", "image", "video", "pdf"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      },
+      "glm-5.2": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["high", "max"]}]
+      },
+      "glm-4.7": {
+        "limit": {"context": 202752, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "toggle"}]
+      }
+    }
+  },
+  "zai-coding-plan": {
+    "models": {
+      "glm-5.3": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      }
+    }
+  },
+  "openrouter": {
+    "models": {
+      "z-ai/glm-5.3": {
+        "limit": {"context": 1048576, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      }
+    }
+  },
+  "deepseek": {
+    "models": {
+      "deepseek-flash": {
+        "limit": {"context": 1048576, "output": 393216},
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "high", "max"]}]
+      }
+    }
+  },
+  "opencode": {
+    "models": {
+      "glm-5.3": {
+        "limit": {"context": 1000000, "output": 131072},
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "reasoning": true,
+        "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+      }
+    }
+  }
+}
