@@ -132,7 +132,7 @@ See `proposal.md` for motivation. Current state and constraints that shape the a
   3. Commit `pending_json` in SQLite (`{op: "create"|"update", intended: {owned paths}, prior: {present, value per owned path}, observed_updated_at: ...}`).
   4. Issue the HTTP create/update. On 409 -> re-plan. On timeout -> leave pending and resolve by readback.
   5. Read back the saved record and compare owned paths to intended values. If equal -> transactionally write `managed_json`, clear `pending_json`, set status (`synced`, or `partial` when a required output such as the native meter is missing) and `last_verified_at`. If mismatch -> record error/partial; do not mark synced.
-  6. Restart recovery: for every row with non-null `pending_json`, read the remote record: owned fields equal intended -> finalize; equal prior -> re-plan; otherwise conflict.
+  6. Restart recovery: for every row with non-null `pending_json`, read the remote record: owned fields equal intended and Open WebUI model history shows a worker commit at/after `started_at` -> finalize; equal prior -> re-plan; equal intended without a worker commit (operator saved the same value) -> conflict and preserve; otherwise conflict. A permission rejection after an earlier ambiguous attempt (network/read error or retried 429/5xx) never clears `pending_json`.
 - Dry run: computes and logs the plan, may update `observed_json`, but never writes `pending_json`/`managed_json`/status `synced` and never calls create/update.
 
 ### D5. models.dev catalog cache

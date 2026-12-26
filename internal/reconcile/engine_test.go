@@ -45,6 +45,8 @@ type fakeOWUI struct {
 	failConfig     bool
 	liveEmpty      bool
 	versionCounter int
+	history        map[string][]map[string]any
+	historyClock   func() int64
 }
 
 type requestLog struct {
@@ -57,8 +59,9 @@ type requestLog struct {
 func newFakeOWUI(t *testing.T) *fakeOWUI {
 	t.Helper()
 	return &fakeOWUI{
-		saved:  map[string]map[string]any{},
-		config: map[string]any{},
+		saved:   map[string]map[string]any{},
+		config:  map[string]any{},
+		history: map[string][]map[string]any{},
 	}
 }
 
@@ -69,6 +72,7 @@ func (f *fakeOWUI) handler() http.Handler {
 	mux.HandleFunc("/api/v1/models/model", f.handleGetOrUpdateSaved)
 	mux.HandleFunc("/api/v1/models/create", f.handleCreate)
 	mux.HandleFunc("/api/v1/models/model/update", f.handleUpdate)
+	mux.HandleFunc("/api/v1/models/model/history", f.handleHistory)
 	mux.HandleFunc("/api/v1/configs/models", f.handleConfig)
 	mux.HandleFunc("/openai/config", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -250,6 +254,7 @@ func (f *fakeOWUI) handleCreate(w http.ResponseWriter, r *http.Request) {
 		"access_grants": body["access_grants"],
 	}
 	f.saved[id] = rec
+	f.addHistory(id, body)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rec)
 }
@@ -280,8 +285,52 @@ func (f *fakeOWUI) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	rec["is_active"] = body["is_active"]
 	rec["updated_at"] = 1000 + int64(f.versionCounter)
 	rec["version_id"] = fmt.Sprintf("ver-%d", f.versionCounter)
+	f.addHistory(id, body)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rec)
+}
+
+func (f *fakeOWUI) addHistory(modelID string, body map[string]any) {
+	msg, _ := body["commit_message"].(string)
+	if msg == "" {
+		return
+	}
+	ts := time.Now().Unix()
+	if f.historyClock != nil {
+		ts = f.historyClock()
+	}
+	f.history[modelID] = append(f.history[modelID], map[string]any{
+		"id":             fmt.Sprintf("hist-%d", len(f.history[modelID])+1),
+		"model_id":       modelID,
+		"parent_id":      nil,
+		"user_id":        "admin-1",
+		"commit_message": msg,
+		"created_at":     ts,
+	})
+}
+
+func (f *fakeOWUI) seedWorkerHistory(modelID string, createdAt int64) {
+	f.history[modelID] = append(f.history[modelID], map[string]any{
+		"id":             fmt.Sprintf("hist-%d", len(f.history[modelID])+1),
+		"model_id":       modelID,
+		"parent_id":      nil,
+		"user_id":        "admin-1",
+		"commit_message": CommitMessage,
+		"created_at":     createdAt,
+	})
+}
+
+func (f *fakeOWUI) handleHistory(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, requestLog{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery})
+	id := r.URL.Query().Get("id")
+	entries := f.history[id]
+	if entries == nil {
+		entries = []map[string]any{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(entries)
 }
 
 func (f *fakeOWUI) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -408,6 +457,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	fake := newFakeOWUI(t)
+	fake.historyClock = func() int64 { return 1_800_000_000 }
 	srv := httptest.NewServer(fake.handler())
 	t.Cleanup(srv.Close)
 	h := &harness{t: t, fake: fake, srv: srv, stateDir: t.TempDir(), now: 1_800_000_000}
@@ -867,10 +917,12 @@ func TestEngineCrashAfterRemoteSuccessBeforeSQLiteCommit(t *testing.T) {
 			"high": map[string]any{"label": "High", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "high"}},
 			"low":  map[string]any{"label": "Low", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "low"}},
 		}}
-	// Apply the same update to the fake remote (via client) as the crashed run did.
+	// Apply the same update to the fake remote as the crashed run did, including
+	// the Open WebUI history entry the worker's update created.
 	rec := h.fake.savedCopy("ds.deepseek-flash")
 	rec["params"].(map[string]any)["model_controls"] = map[string]any{"catalogThinking": desired}
 	h.fake.setSaved("ds.deepseek-flash", rec)
+	h.fake.seedWorkerHistory("ds.deepseek-flash", now)
 
 	row := &store.Row{
 		Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
@@ -922,9 +974,11 @@ func TestEngineCrashAfterCreateBeforeSQLiteCommitNoDuplicateCreates(t *testing.T
 	desired := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
 		"max": map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
 	}}
-	// Remote already has the created override.
+	// Remote already has the created override and the history entry the worker
+	// create produced.
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash",
 		map[string]any{"model_controls": map[string]any{"catalogThinking": desired}}, map[string]any{}))
+	h.fake.seedWorkerHistory("ds.deepseek-flash", now)
 	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
 		ObservedJSON: "{}", Status: store.StatusPending, LastSeenAt: now, LastCheckedAt: now}
 	if err := h.store.BeginPending(ctx, row, store.PendingWrite{

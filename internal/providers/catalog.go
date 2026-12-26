@@ -85,10 +85,11 @@ func applyCatalogReasoning(facts *ModelFacts, cat CatalogModel, provider string)
 		return false
 	}
 	source := "catalog:" + provider
-	// Explicit negative answer from the catalog: only applies when the provider
-	// supplied no reasoning evidence at all.
+	// Explicit negative answer from the catalog: apply only when provider-known
+	// support is missing and the provider supplied no effort/toggle evidence.
+	// Provider StatusKnown is preserved.
 	if cat.Reasoning != nil && !*cat.Reasoning {
-		if r.LevelsKnown || r.OffKnown {
+		if r.Supported == StatusKnown || !isMissingStatus(r.Supported) || r.LevelsKnown || r.OffKnown {
 			return false
 		}
 		r.Supported = StatusUnsupported
@@ -135,7 +136,6 @@ func applyCatalogReasoning(facts *ModelFacts, cat CatalogModel, provider string)
 	if isMissingStatus(r.Supported) {
 		r.Supported = StatusKnown
 		r.Source = source
-		r.FromCatalog = true
 		r.NeedsCatalog = false
 		changed = true
 	}
@@ -150,6 +150,13 @@ func applyCatalogReasoning(facts *ModelFacts, cat CatalogModel, provider string)
 		changed = true
 	}
 	if changed {
+		// Record catalog provenance whenever the catalog fills effort levels or
+		// toggle availability too, even if support was already known. `Source`
+		// keeps the provider name for the support itself while `FromCatalog`
+		// marks that the compiled control depends on catalog data (so
+		// controlSource does not attribute it solely to the provider).
+		r.FromCatalog = true
+		r.NeedsCatalog = false
 		facts.CatalogUsed = true
 		facts.CatalogProvider = provider
 	}

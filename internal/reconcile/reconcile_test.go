@@ -1574,3 +1574,96 @@ func TestMalformedOpenRouterReasoningRetainsOwnedControlStale(t *testing.T) {
 		t.Errorf("catalog overrode error reasoning: %q", facts.Reasoning.Supported)
 	}
 }
+
+func TestHelpTextSuppressionFollowsPlannedDescription(t *testing.T) {
+	spec := openRouterSpec()
+	facts := openRouterFacts(t)
+	lastControl := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"reasoning": map[string]any{"effort": "max"}}},
+	}}
+	newInput := func(savedDesc string, managed map[string]store.ManagedEntry) Input {
+		in := baseInput(t, facts, spec, "or.z-ai/glm-5.3")
+		in.HasSaved = true
+		in.Saved = &SavedRecord{ID: "or.z-ai/glm-5.3", IsActive: true, WriteAccess: boolPtr(true), HasParams: true,
+			Params: map[string]any{"model_controls": map[string]any{"catalogThinking": lastControl}},
+			Meta:   map[string]any{"description": savedDesc}}
+		if managed != nil {
+			in.Prev = &store.Row{Instance: "home", ConnectionKey: spec.Key, UpstreamID: "z-ai/glm-5.3", OWUIID: "or.z-ai/glm-5.3", ManagedJSON: string(mustMarshal(managed))}
+		}
+		in.Policy = applyPolicy("or.z-ai/glm-5.3")
+		return in
+	}
+	// 1) Generated description actively maintained -> no duplicate help text.
+	managedGen := map[string]store.ManagedEntry{
+		OwnedControl:     {Original: store.OriginalValue{Present: false}, LastApplied: lastControl, VerifiedAt: 1},
+		OwnedDescription: {Original: store.OriginalValue{Present: false}, LastApplied: "Context 1,048,576 tokens · Max output 943,718 tokens", VerifiedAt: 1},
+	}
+	d := Plan(newInput("Context 1,048,576 tokens · Max output 943,718 tokens", managedGen))
+	if d.Control == nil || d.Control.Description != "" {
+		t.Errorf("maintained generated description should suppress help text: %+v", d.Control)
+	}
+	// 2) Description writes disabled -> help text shown on the control.
+	in := newInput("Existing description", managedGen)
+	in.Features.ContextDescriptionIfEmpty = false
+	d = Plan(in)
+	if d.Control == nil || d.Control.Description != "Context 1,048,576 tokens · Max output 943,718 tokens" {
+		t.Errorf("disabled description writes should show help text: %+v", d.Control)
+	}
+	// 3) Owned generated description withdrawn because provider text appeared -> help text shown.
+	in = newInput("Context 1,048,576 tokens · Max output 943,718 tokens", managedGen)
+	in.Facts.ProviderDescription = "Provider description"
+	d = Plan(in)
+	withdrawn := false
+	for _, f := range d.Fields {
+		if f.Path == OwnedDescription && f.Action == ActionUpdate {
+			withdrawn = true
+		}
+	}
+	if !withdrawn {
+		t.Errorf("expected owned generated description withdrawal: %+v", d.Fields)
+	}
+	if d.Control == nil || d.Control.Description != "Context 1,048,576 tokens · Max output 943,718 tokens" {
+		t.Errorf("withdrawn description should show help text on control: %+v", d.Control)
+	}
+	// 4) Empty description will be filled with capacity text -> no help text.
+	managedControlOnly := map[string]store.ManagedEntry{
+		OwnedControl: {Original: store.OriginalValue{Present: false}, LastApplied: lastControl, VerifiedAt: 1},
+	}
+	in = newInput("", managedControlOnly)
+	d = Plan(in)
+	if d.Description == "" {
+		t.Errorf("expected description fill: %+v", d)
+	}
+	if d.Control == nil || d.Control.Description != "" {
+		t.Errorf("filled description should suppress help text: %+v", d.Control)
+	}
+}
+
+func TestControlSourceUsesCatalogWhenControlDependsOnCatalog(t *testing.T) {
+	spec := providers.ConnectionSpec{Key: "zen-prod", Prefix: "zen", Adapter: providers.AdapterOpenCode, Catalog: providers.CatalogOpenCode}
+	row := liveFromMap(t, `{
+		"id":"zen.x","type":"chat","limit":{"context":1000000,"output":131072},
+		"capabilities":{"reasoning":{"supported":true}},
+		"api":{"chat-completions":{}}
+	}`)
+	facts := providers.ParseLiveRow(spec, row)
+	facts = facts.ApplyCatalog(providers.CatalogModel{
+		Reasoning:        boolPtr(true),
+		ReasoningOptions: []providers.CatalogReasoningOption{{Type: "effort", Values: []string{"low", "high"}}},
+	}, providers.CatalogOpenCode)
+	ctrl := providers.CompileControl(spec, facts)
+	in := Input{Spec: spec, Facts: facts}
+	if got := controlSource(ctrl, in); got != "catalog:opencode" {
+		t.Errorf("catalog-dependent control attributed to %q, want catalog:opencode", got)
+	}
+	// Provider-only facts stay attributed to the provider.
+	row2 := liveFromMap(t, `{
+		"id":"zen.x","type":"chat","limit":{"context":1000000,"output":131072},
+		"capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}},
+		"api":{"chat-completions":{}}
+	}`)
+	facts2 := providers.ParseLiveRow(spec, row2)
+	if got := controlSource(providers.CompileControl(spec, facts2), Input{Spec: spec, Facts: facts2}); got != "provider:opencode" {
+		t.Errorf("provider-only control attributed to %q", got)
+	}
+}

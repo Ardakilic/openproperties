@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -915,5 +916,101 @@ func TestNestedEnvelopeKeysExcludedFromProviderFields(t *testing.T) {
 	}
 	if _, ok := rows[0].ProviderFields["top_provider"]; !ok {
 		t.Error("nested-only metadata should still be merged")
+	}
+}
+
+func TestAmbiguousAttemptTracking(t *testing.T) {
+	// First attempt fails with a network error, second returns 403.
+	// The error must be classified as a permission error AND flagged as after an ambiguous attempt.
+	var attempts int32
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			return nil, errors.New("connection reset")
+		}
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader(`{"detail":"ACCESS_PROHIBITED"}`)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+	c, err := New("http://example.com", "k",
+		WithHTTPClient(&http.Client{Transport: transport}),
+		WithMaxAttempts(3),
+		WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.UpdateModel(context.Background(), ModelForm{ID: "x"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !IsPermission(err) {
+		t.Errorf("should be permission error: %v", err)
+	}
+	if !IsAfterAmbiguous(err) {
+		t.Errorf("should be flagged AfterAmbiguous: %v", err)
+	}
+	// A plain definitive 403 on the first attempt is not ambiguous.
+	attempts = 0
+	transport2 := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&attempts, 1)
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader(`{"detail":"ACCESS_PROHIBITED"}`)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+	c2, _ := New("http://example.com", "k", WithHTTPClient(&http.Client{Transport: transport2}), WithMaxAttempts(3))
+	_, err = c2.UpdateModel(context.Background(), ModelForm{ID: "x"})
+	if !IsPermission(err) || IsAfterAmbiguous(err) {
+		t.Errorf("first-attempt 403 should be permission but not ambiguous: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("403 should not retry, attempts=%d", attempts)
+	}
+	// IsAfterAmbiguous on nil / non-Error.
+	if IsAfterAmbiguous(nil) || IsAfterAmbiguous(errors.New("plain")) {
+		t.Error("non-error should not be ambiguous")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGetModelHistory(t *testing.T) {
+	var gotPath, gotID, gotPage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotID = r.URL.Query().Get("id")
+		gotPage = r.URL.Query().Get("page")
+		_, _ = w.Write([]byte(`[{"id":"hist-1","model_id":"or.z-ai/glm-5.3","parent_id":null,"user_id":"admin-1","commit_message":"model-sync: reconcile owned fields","created_at":1800000000}]`))
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "k", noSleep())
+	entries, err := c.GetModelHistory(context.Background(), "or.z-ai/glm-5.3", 0)
+	if err != nil {
+		t.Fatalf("GetModelHistory: %v", err)
+	}
+	if gotPath != "/api/v1/models/model/history" || gotID != "or.z-ai/glm-5.3" || gotPage != "1" {
+		t.Errorf("request path=%q id=%q page=%q", gotPath, gotID, gotPage)
+	}
+	if len(entries) != 1 || entries[0].ID != "hist-1" || entries[0].CommitMessage == nil || *entries[0].CommitMessage != "model-sync: reconcile owned fields" || entries[0].CreatedAt != 1800000000 {
+		t.Errorf("entries = %+v", entries)
+	}
+	if entries[0].ParentID != nil {
+		t.Errorf("parent id should be nil: %v", entries[0].ParentID)
+	}
+	// Not found error propagates.
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv404.Close()
+	c404, _ := New(srv404.URL, "k", noSleep())
+	if _, err := c404.GetModelHistory(context.Background(), "x", 1); !IsPermission(err) {
+		t.Errorf("expected permission error, got %v", err)
 	}
 }

@@ -249,7 +249,7 @@ unhealthy: the failure appears in logs, the run summary and `last_run_status`.
    is set).
 6. Clear `apply_allowlist` and set `apply_all_mapped_models: true` to enroll new models
    automatically on the configured connections. **Restart the existing container after
-   editing `config.yaml`** (`docker compose up -d --force-recreate model-sync` or
+   editing `config.yaml`** (`SYNC_MODE=apply docker compose up -d --force-recreate model-sync` or
    `docker compose restart model-sync`): `config.yaml` is loaded once at `serve` startup
    and copied into the engine, so running cycles do not pick up configuration changes.
 7. Confirm the next unchanged cycle makes zero writes (`writes=0`).
@@ -320,9 +320,14 @@ unhealthy: the failure appears in logs, the run summary and `last_run_status`.
 - **Pending-write protocol.** `pending_json` is committed before any HTTP write. After
   readback verification, `managed_json` is updated and `pending_json` cleared in a
   transaction. On startup, every pending row is resolved against the remote record:
-  remote equals intended → finalize; remote equals prior (or absent for a create) → clear
-  pending and re-plan; anything else → mark conflict and preserve the remote value. A
-  timeout alone never proves a create failed.
+  remote equals intended **and** Open WebUI's model history shows a worker commit at or
+  after the pending write started → finalize; remote equals prior (or absent for a create)
+  → clear pending and re-plan; remote equals intended but no worker commit exists (for
+  example an operator saved the same value) → conflict, preserving the remote value;
+  anything else → mark conflict and preserve the remote value. A timeout alone never
+  proves a create failed. A permission rejection is treated as a definitive no-write only
+  when it is the first attempt; if an earlier attempt of the same request was ambiguous
+  (network or read error), `pending_json` is kept for recovery.
 - **Write cap and mass-change guard.** At most `max_writes_per_run` writes per cycle. If
   more than half of previously owned models (with at least 5 owned) would lose an option or
   a control in one pass, those writes are aborted and reported.
@@ -431,9 +436,12 @@ Behavior scenarios verified through the test suite (`go test -race ./...`):
 
 - rollback: restoring worker-owned fields from `managed_json` (store round-trip, finalize,
   operator-edit conflict preservation, dry-run after apply keeping ownership/status);
-- restart recovery: pending with remote already applied → finalize with zero duplicate
-  creates; pending untouched → re-plan and write once; pending uncertain → conflict
-  preserving the remote value; ambiguous write failure → pending left for recovery;
+- restart recovery: pending with remote already applied and confirmed by Open WebUI model
+  history → finalize with zero duplicate creates; value match
+  without a worker history entry → conflict, operator value preserved; pending untouched →
+  re-plan and write once; pending uncertain → conflict preserving the remote value;
+  ambiguous write failure → pending left for recovery; ambiguous attempt followed by a
+  permission rejection → pending retained;
 - same-ID drift: provider effort list change updates only the owned control; a removed
   level is removed; a source change with the same effective value makes zero writes and
   refreshes provenance;
@@ -548,6 +556,34 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
    where the current Open WebUI value still equals `last_applied`, restore `original` in the
    admin UI (or via `POST /api/v1/models/model/update`): if `present` is false, remove the
    key; otherwise set the original value. Never overwrite an operator-edited value.
+
+   **Pending writes are not in `managed_json`.** If `serve` was interrupted after Open
+   WebUI accepted a write but before SQLite finalized ownership, the local evidence is in
+   `pending_json` instead:
+
+   ```sql
+   SELECT owui_id, pending_json FROM model_state WHERE pending_json IS NOT NULL;
+   ```
+
+   Each pending entry is `{op, intended, prior, observed_updated_at, started_at}` where
+   `intended` maps owned paths to the intended value and `prior` maps each path to
+   `{present, value}` from before the write. Because the container is now in dry-run,
+   startup pending recovery does not run, so the worker will not touch these rows. For each
+   pending path, compare the current Open WebUI value with `intended` and `prior`:
+
+   - current equals `intended` and Open WebUI's model history (`GET /api/v1/models/model/history?id=<id>`)
+     shows a `model-sync: reconcile owned fields` commit: the worker's write landed.
+     For an update, restore `prior` (if `present` is false, remove the key; otherwise set
+     the original value). For `op: "create"`, the override was created by the worker: use
+     **Reset** or delete in the admin UI, or remove the owned fields as described above.
+   - current equals `prior` (or is absent when `present` is false): the write never landed;
+     nothing to restore.
+   - current matches neither: an operator edited the field after the interruption; preserve
+     the operator value and do not overwrite it.
+
+   Do not restart apply-mode scheduled writes just to clear pending entries. If you want the
+   worker to resolve them, do so only after deciding whether the remote value should be
+   kept, then run apply mode with the same volume and a plan you have reviewed.
 4. **Created overrides:** do not try to identify worker-created records from
    `managed_json` alone. `original.present: false` also appears for fields that were absent
    on records the worker only updated, and absent managed fields say nothing about the

@@ -153,26 +153,34 @@ func Plan(in Input) Decision {
 	}
 	planControl(&d, in, desiredControl, managed, preexistingControl, preexistingReasoning, explicitlyUnsupported)
 
-	// Decide help text on control: when the model description is already
-	// populated or description writes are disabled, the capacity text goes in
-	// the managed control's description help text instead.
-	existingDesc, hasDesc := getPath(in.SavedMeta(), "description")
+	// Decide the description field first so help text can be suppressed only
+	// when the planned description will continue to display the capacity.
+	existingDesc, _ := getPath(in.SavedMeta(), "description")
 	descText := ""
 	if s, ok := existingDesc.(string); ok {
 		descText = s
 	}
-	descNonEmpty := (hasDesc && strings.TrimSpace(descText) != "") || in.Facts.ProviderDescription != ""
-	descriptionAvailable := in.Features.ContextDescriptionIfEmpty && !descNonEmpty
-	// A description generated and still owned by the worker already displays the
-	// capacity, so it does not also trigger help text on the control. Existing
-	// human/provider descriptions do.
-	descOwnedUnchanged := false
-	if prevDesc, owned := d.Managed[OwnedDescription]; owned {
-		if cur, ok := getPathOrNil(in.SavedMeta(), "description"); ok && equalJSON(cur, prevDesc.LastApplied) {
-			descOwnedUnchanged = true
+	if in.Features.ContextDescriptionIfEmpty {
+		planDescription(&d, in, capacityText, descText)
+	}
+	// A description that is (or will be) the generated capacity text already
+	// displays the capacity; in that case do not also add help text to the
+	// control. Help text is shown when description writes are disabled, when a
+	// non-generated description (human/provider) exists, or when an owned
+	// generated description is withdrawn because provider text appeared.
+	descriptionDisplaysCapacity := false
+	for _, f := range d.Fields {
+		if f.Path != OwnedDescription {
+			continue
+		}
+		switch f.Action {
+		case ActionNone, ActionCreate, ActionUpdate:
+			if s, ok := f.Desired.(string); ok && s == capacityText {
+				descriptionDisplaysCapacity = true
+			}
 		}
 	}
-	helpTextOnControl := in.Features.ContextHelpOnManagedControls && capacityText != "" && !descriptionAvailable && !descOwnedUnchanged
+	helpTextOnControl := in.Features.ContextHelpOnManagedControls && capacityText != "" && !descriptionDisplaysCapacity
 
 	if helpTextOnControl && d.Control != nil {
 		d.Control.Description = capacityText
@@ -212,10 +220,6 @@ func Plan(in Input) Decision {
 		}
 	}
 
-	// Decide description field.
-	if in.Features.ContextDescriptionIfEmpty {
-		planDescription(&d, in, capacityText, descText)
-	}
 	if capacityText != "" && d.Description == "" && (d.Control == nil || d.Control.Description == "") && d.ControlHelpText == "" {
 		d.Reasons = append(d.Reasons, "no display field available for context; retained in state")
 	}

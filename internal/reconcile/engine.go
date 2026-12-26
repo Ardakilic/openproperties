@@ -24,6 +24,7 @@ type APIClient interface {
 	UpdateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error)
 	GetModelsConfig(ctx context.Context) (*owui.ModelsConfig, error)
 	ListConnectionModels(ctx context.Context, urlIdx int) ([]map[string]any, error)
+	GetModelHistory(ctx context.Context, id string, page int) ([]owui.ModelHistoryEntry, error)
 }
 
 // Catalog is the subset of the catalog cache used by the engine.
@@ -51,6 +52,10 @@ type EngineOptions struct {
 	Logger               *slog.Logger
 	MinStalePolls        int
 }
+
+// CommitMessage is sent with every Open WebUI create/update so the worker's
+// own writes can be distinguished in Open WebUI's model history.
+const CommitMessage = "model-sync: reconcile owned fields"
 
 // ConnectionConfig mirrors config.Connection.
 type ConnectionConfig struct {
@@ -708,7 +713,7 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 		Meta:          payloadMeta,
 		Params:        payloadParams,
 		IsActive:      true,
-		CommitMessage: "model-sync: reconcile owned fields",
+		CommitMessage: CommitMessage,
 	}
 	if d.Action == ActionUpdate && saved != nil {
 		form.Name = saved.Name
@@ -726,6 +731,16 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 		_, writeErr = e.Client.CreateModel(ctx, form)
 	} else {
 		_, writeErr = e.Client.UpdateModel(ctx, form)
+	}
+	if writeErr != nil && owui.IsAfterAmbiguous(writeErr) {
+		// An earlier attempt of this request failed with a network/read error,
+		// so Open WebUI may already have committed it. This later rejection
+		// (including 401/403) proves nothing about that earlier attempt: keep
+		// pending_json for recovery instead of clearing it.
+		errText := truncate(writeErr.Error(), 200)
+		_ = e.Store.SetStatus(ctx, e.Opts.Instance, d.ConnectionKey, d.UpstreamID, StatusError, &errText, now)
+		d.Status = StatusError
+		return false, writeErr
 	}
 	if writeErr != nil && owui.IsConflict(writeErr) {
 		// 409: re-plan once from a fresh read.
@@ -766,7 +781,8 @@ func (e *Engine) executeWrite(ctx context.Context, d *Decision, facts providers.
 		_, writeErr = e.Client.UpdateModel(ctx, form)
 	}
 	if writeErr != nil && owui.IsPermission(writeErr) {
-		// Rejected before any write: clear pending and report.
+		// Definitive rejection of the first attempt: no write happened, so clear
+		// pending and report.
 		errText := truncate(writeErr.Error(), 200)
 		_ = e.Store.ClearPending(ctx, e.Opts.Instance, d.ConnectionKey, d.UpstreamID, StatusError, &errText, now)
 		d.Status = StatusError
@@ -1045,6 +1061,22 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 					Original: orig, LastApplied: val, Source: source, VerifiedAt: now,
 				}
 			}
+			proven, proofErr := e.proveWorkerWrite(ctx, row.OWUIID, p)
+			if proofErr != nil {
+				log.Warn("pending recovery: cannot confirm write provenance; leaving pending", "model", row.OWUIID, "error", proofErr)
+				continue
+			}
+			if !proven {
+				// The remote value matches the intended value, but there is no
+				// evidence the worker's own write produced it (for example an
+				// operator saved the same value after pending_json was
+				// committed). Never claim a pre-existing value: preserve the
+				// remote record and report a conflict.
+				errMsg := "remote matches intended but worker write not confirmed"
+				_ = e.Store.ClearPending(ctx, row.Instance, row.ConnectionKey, row.UpstreamID, store.StatusConflict, &errMsg, now)
+				log.Warn("pending recovered: value match not proven to be a worker write; preserved as conflict", "model", row.OWUIID)
+				continue
+			}
 			if err := e.Store.FinalizeManaged(ctx, row.Instance, row.ConnectionKey, row.UpstreamID, managed, store.StatusSynced, now, nil); err != nil {
 				log.Warn("pending recovery finalize failed", "model", row.OWUIID, "error", err)
 				continue
@@ -1063,6 +1095,33 @@ func (e *Engine) recoverPending(ctx context.Context, now int64) error {
 		}
 	}
 	return nil
+}
+
+// proveWorkerWrite checks Open WebUI's model history for a commit written by
+// this worker at or after the pending write started. Equality of the remote
+// value alone cannot distinguish a worker write from an operator saving the
+// same value. Returns (false, nil) when history proves the worker did not
+// write (including when the history API is unavailable), and an error when
+// the history lookup itself failed transiently.
+func (e *Engine) proveWorkerWrite(ctx context.Context, owuiID string, p *store.PendingWrite) (bool, error) {
+	entries, err := e.Client.GetModelHistory(ctx, owuiID, 1)
+	if err != nil {
+		if owui.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	tolerance := int64(5)
+	for _, entry := range entries {
+		if entry.CommitMessage == nil || *entry.CommitMessage != CommitMessage {
+			continue
+		}
+		if entry.CreatedAt+tolerance < p.StartedAt {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func readPath(m *owui.SavedModel, path string) (any, bool) {

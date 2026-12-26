@@ -49,6 +49,10 @@ type Error struct {
 	Message    string
 	RetryAfter time.Duration
 	Attempts   int
+	// AfterAmbiguous is true when an earlier attempt of the same request failed
+	// with a network or read error, so the server may already have committed the
+	// request even though this final attempt was rejected.
+	AfterAmbiguous bool
 }
 
 // Error implements error.
@@ -72,6 +76,13 @@ func IsConflict(err error) bool { return hasKind(err, KindConflict) }
 
 // IsNotFound reports whether err is an HTTP 404 error.
 func IsNotFound(err error) bool { return hasKind(err, KindNotFound) }
+
+// IsAfterAmbiguous reports whether err is a definitive response received only
+// after an earlier attempt whose outcome was unknown (network/read error).
+func IsAfterAmbiguous(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.AfterAmbiguous
+}
 
 // IsRetryable reports whether err is a transient upstream/network error.
 func IsRetryable(err error) bool {
@@ -258,6 +269,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		maxAttempts = DefaultMaxAttempts
 	}
 	var lastErr error
+	ambiguous := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(payload))
 		if err != nil {
@@ -271,9 +283,10 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, &Error{Kind: KindNetwork, Method: method, Path: path, Message: "request canceled", Attempts: attempt}
+				return nil, &Error{Kind: KindNetwork, Method: method, Path: path, Message: "request canceled", Attempts: attempt, AfterAmbiguous: ambiguous}
 			}
-			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt}
+			ambiguous = true
+			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt, AfterAmbiguous: ambiguous}
 			if attempt < maxAttempts {
 				if serr := c.sleep(ctx, c.backoff(attempt)); serr != nil {
 					return nil, lastErr
@@ -284,7 +297,8 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: "read response: " + c.sanitize(readErr.Error()), Attempts: attempt}
+			ambiguous = true
+			lastErr = &Error{Kind: KindNetwork, Method: method, Path: path, Message: "read response: " + c.sanitize(readErr.Error()), Attempts: attempt, AfterAmbiguous: ambiguous}
 			if attempt < maxAttempts {
 				if serr := c.sleep(ctx, c.backoff(attempt)); serr != nil {
 					return nil, lastErr
@@ -298,19 +312,19 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 				dec := json.NewDecoder(bytes.NewReader(data))
 				dec.UseNumber()
 				if err := dec.Decode(out); err != nil {
-					return data, &Error{Kind: KindDecode, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt}
+					return data, &Error{Kind: KindDecode, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(err.Error()), Attempts: attempt, AfterAmbiguous: ambiguous}
 				}
 			}
 			return data, nil
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-			return data, &Error{Kind: KindPermission, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindPermission, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt, AfterAmbiguous: ambiguous}
 		case resp.StatusCode == http.StatusConflict:
-			return data, &Error{Kind: KindConflict, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindConflict, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt, AfterAmbiguous: ambiguous}
 		case resp.StatusCode == http.StatusNotFound:
-			return data, &Error{Kind: KindNotFound, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindNotFound, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt, AfterAmbiguous: ambiguous}
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), c.now())
-			lastErr = &Error{Kind: KindUpstream, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), RetryAfter: retryAfter, Attempts: attempt}
+			lastErr = &Error{Kind: KindUpstream, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), RetryAfter: retryAfter, Attempts: attempt, AfterAmbiguous: ambiguous}
 			if attempt < maxAttempts {
 				wait := c.backoff(attempt)
 				if retryAfter > wait {
@@ -319,10 +333,13 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 				if serr := c.sleep(ctx, wait); serr != nil {
 					return nil, lastErr
 				}
+				// A retried attempt may have been processed even if it returned
+				// an error; any later rejection cannot prove it was not.
+				ambiguous = true
 			}
 			continue
 		default:
-			return data, &Error{Kind: KindClient, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt}
+			return data, &Error{Kind: KindClient, Status: resp.StatusCode, Method: method, Path: path, Message: c.sanitize(string(data)), Attempts: attempt, AfterAmbiguous: ambiguous}
 		}
 	}
 	return nil, lastErr
@@ -434,6 +451,29 @@ func (c *Client) GetModelsConfig(ctx context.Context) (*ModelsConfig, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// ModelHistoryEntry is one entry from GET /api/v1/models/model/history.
+type ModelHistoryEntry struct {
+	ID            string  `json:"id"`
+	ModelID       string  `json:"model_id"`
+	ParentID      *string `json:"parent_id"`
+	UserID        string  `json:"user_id"`
+	CommitMessage *string `json:"commit_message"`
+	CreatedAt     int64   `json:"created_at"`
+}
+
+// GetModelHistory calls GET /api/v1/models/model/history?id=<id>&page=<page>.
+func (c *Client) GetModelHistory(ctx context.Context, id string, page int) ([]ModelHistoryEntry, error) {
+	if page <= 0 {
+		page = 1
+	}
+	path := "/api/v1/models/model/history?id=" + url.QueryEscape(id) + "&page=" + strconv.Itoa(page)
+	var entries []ModelHistoryEntry
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // ListConnectionModels calls GET /openai/models/{url_idx}.

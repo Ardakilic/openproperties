@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -786,10 +788,11 @@ func TestEngineRecoveryWithdrawalRemovesOwnership(t *testing.T) {
 	liveWithDesc["description"] = "Provider description"
 	h.fake.setLive(liveWithDesc)
 	// Simulate a pending withdrawal that was applied remotely (description removed)
-	// but not finalized in SQLite.
+	// but not finalized in SQLite. The worker's update created a history entry.
 	rec := h.fake.savedCopy("ds.deepseek-flash")
 	delete(rec["meta"].(map[string]any), "description")
 	h.fake.setSaved("ds.deepseek-flash", rec)
+	h.fake.seedWorkerHistory("ds.deepseek-flash", 1)
 	row, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
 	_ = h.store.Close()
 	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(h.stateDir, store.DBFile)+"?_pragma=busy_timeout(5000)")
@@ -844,6 +847,7 @@ func TestEngineRecoveryUpdatesExistingEntryPreservingOriginal(t *testing.T) {
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash",
 		map[string]any{"model_controls": map[string]any{"catalogThinking": map[string]any{"label": "New"}}},
 		map[string]any{"description": "Existing"}))
+	h.fake.seedWorkerHistory("ds.deepseek-flash", 1)
 	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
 		ObservedJSON: "{}", ManagedJSON: string(mustMarshal(managed)), Status: store.StatusPending, LastSeenAt: 1, LastCheckedAt: 1}
 	if err := h.store.BeginPending(ctx, row, store.PendingWrite{
@@ -925,8 +929,9 @@ func TestEnginePreWriteErrorUpsertsObservationWithoutRow(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	// No saved record -> create path, no state row exists yet.
-	// Make CreateModel fail with a non-permission error; the run error handler
-	// must upsert an error row.
+	// The pre-create GetSaved fails with a network error before BeginPending runs,
+	// so executeWrite returns an error without ever committing pending_json. The
+	// run-level error handler must still upsert an error observation row.
 	e := h.engine("apply", nil, true)
 	e.Client = &failCreateClient{reconcileAPIClient: e.Client}
 	res := e.Run(ctx)
@@ -949,6 +954,12 @@ func TestEnginePreWriteErrorUpsertsObservationWithoutRow(t *testing.T) {
 }
 
 type failCreateClient struct{ reconcileAPIClient }
+
+// GetSaved fails with a network error on the pre-create record check, before
+// BeginPending is called.
+func (c *failCreateClient) GetSaved(ctx context.Context, id string) (*owui.SavedModel, error) {
+	return nil, &owui.Error{Kind: owui.KindNetwork, Method: "GET", Path: "/api/v1/models/model", Message: "connection reset"}
+}
 
 func (c *failCreateClient) CreateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
 	return nil, &owui.Error{Kind: owui.KindNetwork, Method: "POST", Path: "/api/v1/models/create", Message: "connection reset"}
@@ -1023,6 +1034,8 @@ func TestEngineNonWriteUpdateDoesNotModifyManaged(t *testing.T) {
 	live["effort"] = map[string]any{"supported_levels": []any{"low", "high"}}
 	h.fake.setLive(live)
 	h.fake.resetRequests()
+	// Advance the clock so an overwrite of last_verified_at would be detected.
+	h.now += 3600
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run2: %s", res.ExitReason)
@@ -1078,6 +1091,8 @@ func TestEngineNonWriteWithdrawalDoesNotModifyManaged(t *testing.T) {
 	h.fake.setLive(live)
 	e.Opts.ApplyAllowlist = []string{"other.model"}
 	h.fake.resetRequests()
+	// Advance the clock so an overwrite of last_verified_at would be detected.
+	h.now += 3600
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run2: %s", res.ExitReason)
@@ -1094,5 +1109,191 @@ func TestEngineNonWriteWithdrawalDoesNotModifyManaged(t *testing.T) {
 	}
 	if got := h.fake.savedCopy("ds.deepseek-flash")["meta"].(map[string]any)["description"]; got != beforeSavedDesc {
 		t.Errorf("saved description must not be modified without a write: got %v, want %v", got, beforeSavedDesc)
+	}
+}
+
+func TestEngineRecoveryDoesNotClaimOperatorValueWithoutWorkerHistory(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	// Existing saved record; the worker planned a first fill and committed pending_json,
+	// then crashed before sending the POST.
+	rec := savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"})
+	h.fake.setSaved("ds.deepseek-flash", rec)
+	desired := map[string]any{"label": "Thinking", "display": "menu", "options": map[string]any{
+		"max": map[string]any{"label": "Max", "params": map[string]any{"thinking": map[string]any{"type": "enabled"}, "reasoning_effort": "max"}},
+	}}
+	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
+		ObservedJSON: "{}", Status: store.StatusPending, LastSeenAt: 1, LastCheckedAt: 1}
+	if err := h.store.BeginPending(ctx, row, store.PendingWrite{
+		Op: "update", Intended: map[string]any{OwnedControl: desired},
+		Prior: map[string]any{OwnedControl: map[string]any{"present": false, "value": nil}}, StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An administrator independently saves the same control value. There is no
+	// worker history entry.
+	rec["params"].(map[string]any)["model_controls"] = map[string]any{"catalogThinking": desired}
+	h.fake.setSaved("ds.deepseek-flash", rec)
+	h.restart()
+	e := h.engine("apply", nil, true)
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.PendingJSON != nil {
+		t.Errorf("pending should be resolved")
+	}
+	// Recovery records conflict; the planning pass in the same run then treats
+	// the unowned value as pre-existing and preserves it (skip).
+	if got.Status != store.StatusConflict && got.Status != store.StatusSkipped {
+		t.Errorf("status = %q, want conflict or skipped", got.Status)
+	}
+	managed, _ := store.ParseManaged(got.ManagedJSON)
+	if _, owned := managed[OwnedControl]; owned {
+		t.Errorf("operator value must not be claimed as worker-owned: %+v", managed)
+	}
+	// The operator's value must remain untouched, and a second run must not overwrite it.
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("must not write on unproven match: %+v", h.fake.writes())
+	}
+	h.fake.resetRequests()
+	if res := e.Run(ctx); res.ExitError {
+		t.Fatalf("run2: %s", res.ExitReason)
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("second run must not overwrite: %+v", h.fake.writes())
+	}
+	if controlOf(t, h.fake.savedCopy("ds.deepseek-flash"))["label"] != "Thinking" {
+		t.Error("operator value lost")
+	}
+}
+
+func TestEngineRecoveryHistoryLookupFailureLeavesPending(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	rec := savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"})
+	rec["params"].(map[string]any)["model_controls"] = map[string]any{"catalogThinking": map[string]any{"label": "Thinking"}}
+	h.fake.setSaved("ds.deepseek-flash", rec)
+	row := &store.Row{Instance: "home", ConnectionKey: "ds-prod", UpstreamID: "deepseek-flash", OWUIID: "ds.deepseek-flash",
+		ObservedJSON: "{}", Status: store.StatusPending, LastSeenAt: 1, LastCheckedAt: 1}
+	if err := h.store.BeginPending(ctx, row, store.PendingWrite{
+		Op: "update", Intended: map[string]any{OwnedControl: map[string]any{"label": "Thinking"}},
+		Prior: map[string]any{OwnedControl: map[string]any{"present": false, "value": nil}}, StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	e := h.engine("apply", nil, true)
+	e.Client = &failHistoryClient{reconcileAPIClient: e.Client}
+	if err := e.recoverPending(ctx, h.now); err != nil {
+		t.Fatalf("recoverPending: %v", err)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.PendingJSON == nil {
+		t.Error("pending must be retained when the history lookup fails")
+	}
+	managed, _ := store.ParseManaged(got.ManagedJSON)
+	if len(managed) != 0 {
+		t.Errorf("must not claim ownership when provenance cannot be checked: %+v", managed)
+	}
+}
+
+type failHistoryClient struct{ reconcileAPIClient }
+
+func (c *failHistoryClient) GetModelHistory(ctx context.Context, id string, page int) ([]owui.ModelHistoryEntry, error) {
+	return nil, &owui.Error{Kind: owui.KindNetwork, Method: "GET", Path: "/api/v1/models/model/history", Message: "connection reset"}
+}
+
+func TestEngineAmbiguousThenPermissionKeepsPending(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	e := h.engine("apply", nil, true)
+	e.Client = &ambiguousThenPermissionClient{reconcileAPIClient: e.Client}
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got.PendingJSON == nil {
+		t.Error("pending_json must be preserved after an ambiguous attempt followed by a permission rejection")
+	}
+	if got.Status != store.StatusError {
+		t.Errorf("status = %q, want error", got.Status)
+	}
+}
+
+type ambiguousThenPermissionClient struct{ reconcileAPIClient }
+
+func (c *ambiguousThenPermissionClient) UpdateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
+	return nil, &owui.Error{Kind: owui.KindPermission, Status: 403, Method: "POST", Path: "/api/v1/models/model/update", Message: "ACCESS_PROHIBITED", Attempts: 2, AfterAmbiguous: true}
+}
+
+func (c *ambiguousThenPermissionClient) CreateModel(ctx context.Context, form owui.ModelForm) (*owui.SavedModel, error) {
+	return nil, &owui.Error{Kind: owui.KindPermission, Status: 403, Method: "POST", Path: "/api/v1/models/create", Message: "ACCESS_PROHIBITED", Attempts: 2, AfterAmbiguous: true}
+}
+
+type postFailTransport struct {
+	base   roundTrip
+	failed atomic.Bool
+}
+
+type roundTrip interface {
+	RoundTrip(*http.Request) (*http.Response, error)
+}
+
+func (t *postFailTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/model/update") {
+		if t.failed.CompareAndSwap(false, true) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Body:       io.NopCloser(strings.NewReader(`{"detail":"ACCESS_PROHIBITED"}`)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	}
+	return t.base.RoundTrip(req)
+}
+
+func TestEngineAmbiguousNetworkThenPermissionThroughRealClientKeepsPending(t *testing.T) {
+	h := newHarness(t)
+	defer h.close()
+	ctx := context.Background()
+	h.fake.setLive(dsLive("deepseek-flash"))
+	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
+	transport := &postFailTransport{base: http.DefaultTransport}
+	client, err := owui.New(h.srv.URL, "test-key",
+		owui.WithHTTPClient(&http.Client{Transport: transport, Timeout: 5 * time.Second}),
+		owui.WithMaxAttempts(2),
+		owui.WithBaseDelay(time.Millisecond),
+		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := h.engine("apply", nil, true)
+	e.Client = client
+	res := e.Run(ctx)
+	if res.ExitError {
+		t.Fatalf("run: %s", res.ExitReason)
+	}
+	got, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
+	if got == nil || got.PendingJSON == nil {
+		t.Fatalf("pending_json must be preserved after ambiguous attempt followed by 403: %+v", got)
+	}
+	if got.Status != store.StatusError {
+		t.Errorf("status = %q, want error", got.Status)
+	}
+	if len(h.fake.writes()) != 0 {
+		t.Errorf("no write should have reached the server: %+v", h.fake.writes())
 	}
 }

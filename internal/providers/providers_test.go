@@ -1234,3 +1234,60 @@ func TestOpenRouterOmittedEffortsNotFilledByCatalog(t *testing.T) {
 		t.Errorf("omitted efforts must still produce no control, got %+v", ctrl)
 	}
 }
+
+func TestCatalogReasoningFalsePreservesProviderKnownSupport(t *testing.T) {
+	// Provider-known reasoning support must not be turned into unsupported by catalog reasoning:false.
+	facts := ModelFacts{Reasoning: Reasoning{Supported: StatusKnown, NeedsCatalog: true}}
+	tr := false
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: &tr}, "opencode")
+	if facts.Reasoning.Supported != StatusKnown {
+		t.Errorf("provider-known support was overridden: %q", facts.Reasoning.Supported)
+	}
+	if facts.Reasoning.OffAllowed || facts.Reasoning.LevelsKnown || facts.Reasoning.OffKnown {
+		t.Errorf("catalog reasoning:false must not set options when provider support is known: %+v", facts.Reasoning)
+	}
+	// Unknown provider support still accepts the catalog negative answer.
+	facts = ModelFacts{Reasoning: Reasoning{Supported: StatusUnknown}}
+	facts = facts.ApplyCatalog(CatalogModel{Reasoning: &tr}, "opencode")
+	if facts.Reasoning.Supported != StatusUnsupported {
+		t.Errorf("unknown support should adopt catalog reasoning:false, got %q", facts.Reasoning.Supported)
+	}
+}
+
+func TestCatalogProvenanceRecordedForPartialReasoningFill(t *testing.T) {
+	spec := ConnectionSpec{Key: "zen-prod", Prefix: "zen", Adapter: AdapterOpenCode, Catalog: CatalogOpenCode}
+	// Provider says reasoning is supported but gives no effort/toggle; catalog fills both.
+	row := liveFromMap(map[string]any{
+		"id": "zen.x", "type": "chat",
+		"limit":        map[string]any{"context": 1000000, "output": 131072},
+		"capabilities": map[string]any{"reasoning": map[string]any{"supported": true}},
+		"api":          map[string]any{"chat-completions": map[string]any{}},
+	})
+	facts := ParseLiveRow(spec, row)
+	if facts.Reasoning.Supported != StatusKnown || facts.Reasoning.FromCatalog {
+		t.Fatalf("expected provider-known support before catalog: %+v", facts.Reasoning)
+	}
+	facts = facts.ApplyCatalog(CatalogModel{
+		Reasoning:        boolPtr(true),
+		ReasoningOptions: []CatalogReasoningOption{{Type: "toggle"}, {Type: "effort", Values: []string{"low", "high"}}},
+	}, CatalogOpenCode)
+	if !facts.Reasoning.FromCatalog {
+		t.Error("FromCatalog must be set when catalog fills levels/off")
+	}
+	if !facts.CatalogUsed || facts.CatalogProvider != CatalogOpenCode {
+		t.Errorf("catalog provenance not recorded: used=%v provider=%q", facts.CatalogUsed, facts.CatalogProvider)
+	}
+	if facts.Reasoning.Source != "provider:opencode" {
+		t.Errorf("support source should remain provider, got %q", facts.Reasoning.Source)
+	}
+	ctrl := CompileControl(spec, facts)
+	if ctrl == nil || strings.Join(ctrl.OptionIDs(), ",") != "off,high,low" {
+		t.Fatalf("control = %+v", ctrl)
+	}
+	// Provider-only facts do not set FromCatalog.
+	row2 := liveFromMap(readJSONMap(t, "opencode_glm53.json"))
+	facts2 := ParseLiveRow(spec, row2)
+	if facts2.Reasoning.FromCatalog || facts2.CatalogUsed {
+		t.Errorf("provider-only facts must not record catalog provenance: %+v", facts2)
+	}
+}
