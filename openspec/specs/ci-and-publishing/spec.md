@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provides reusable read-only quality checks on pull requests, an aggregate Go statement coverage gate using go-test-coverage that accepts 8,995 of 10,000 covered statements after one-decimal rounding, and commit-gated multi-platform GHCR publication that promotes `latest` only for the current main tip.
+Provides reusable read-only quality checks on pull requests, an aggregate Go statement coverage gate using go-test-coverage that rounds to one decimal (accepting 8,995 of 10,000 covered statements), and commit-gated multi-platform GHCR publication that promotes `latest` only for the current main tip.
 
 ## Requirements
 
@@ -111,12 +111,12 @@ The repository SHALL provide `.github/workflows/publish-ghcr.yml` triggered by `
 - **THEN** they contain no `always()` or `continue-on-error` on the checks dependency, and no personal access token used for normal publishing
 
 ### Requirement: Workflows and Compose are linted and validated in CI
-CI SHALL validate both workflow files with `actionlint` and validate Compose with a dummy secret file and local test tag. The implementation SHALL also pass `openspec validate add-open-webui-model-sync --strict`, and any automated OpenSpec validation in CI SHALL avoid hardcoding a change name that will later be archived.
+CI SHALL validate both workflow files with `actionlint` and validate Compose with a dummy secret file and local test tag. The implementation SHALL also pass `make openspec`, which strictly validates every active OpenSpec change, and any automated OpenSpec validation in CI SHALL avoid hardcoding a change name that will later be archived.
 
 #### Scenario: actionlint failure fails CI
 - **WHEN** a workflow file contains an invalid expression or syntax
 - **THEN** `actionlint` exits non-zero and CI fails
 
 #### Scenario: Strict OpenSpec validation
-- **WHEN** `openspec validate add-open-webui-model-sync --strict` runs
+- **WHEN** `make openspec` runs
 - **THEN** it exits 0 with no errors or warnings
