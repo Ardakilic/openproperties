@@ -1,0 +1,22 @@
+{
+  "id": "ds.deepseek-flash",
+  "user_id": "admin-1",
+  "base_model_id": null,
+  "name": "ds.deepseek-flash",
+  "params": {
+    "temperature": 0.6,
+    "system": "Keep this system prompt.",
+    "knowledge": [],
+    "tools": [],
+    "model_controls": {}
+  },
+  "meta": {
+    "description": "",
+    "tags": [{"name": "deepseek"}]
+  },
+  "access_grants": [{"principal_type": "user", "principal_id": "user-2", "permission": "read"}],
+  "is_active": true,
+  "updated_at": 1798320000,
+  "created_at": 1798300000,
+  "write_access": true
+}

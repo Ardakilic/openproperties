@@ -1,0 +1,45 @@
+[
+  {
+    "id": "or.z-ai/glm-5.3",
+    "user_id": "admin-1",
+    "base_model_id": null,
+    "name": "or.Z.ai: GLM 5.3",
+    "params": {
+      "temperature": 0.7,
+      "system": "You are a helpful assistant.",
+      "function_calling": "native",
+      "model_controls": {
+        "catalogThinking": {
+          "label": "Thinking",
+          "display": "menu",
+          "options": {
+            "off": {"label": "Off", "params": {"reasoning": {"enabled": false}}},
+            "max": {"label": "Max", "params": {"reasoning": {"effort": "max"}}}
+          }
+        }
+      }
+    },
+    "meta": {
+      "description": "Sanitized live override",
+      "tags": [{"name": "reasoning"}],
+      "capabilities": {"vision": false}
+    },
+    "access_grants": [],
+    "is_active": true,
+    "updated_at": 1798320000,
+    "created_at": 1798300000,
+    "version_id": "ver-1"
+  },
+  {
+    "id": "preset.custom",
+    "user_id": "admin-1",
+    "base_model_id": "or.z-ai/glm-5.3",
+    "name": "Custom preset",
+    "params": {"temperature": 0.2},
+    "meta": {"description": "Preset description"},
+    "access_grants": [],
+    "is_active": true,
+    "updated_at": 1798320000,
+    "created_at": 1798300000
+  }
+]

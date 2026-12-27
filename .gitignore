@@ -32,3 +32,11 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Worker runtime state and secrets
+secrets/
+data/
+config.yaml
+.artifacts/
+*.sqlite3*
+bin/

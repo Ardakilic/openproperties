@@ -1,0 +1,6 @@
+services:
+  model-sync:
+    image: "${MODEL_SYNC_IMAGE:-model-sync:local}"
+    build:
+      context: .
+      dockerfile: Dockerfile

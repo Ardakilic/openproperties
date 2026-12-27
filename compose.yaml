@@ -1,0 +1,35 @@
+services:
+  model-sync:
+    image: "${MODEL_SYNC_IMAGE:?Set MODEL_SYNC_IMAGE to a GHCR image or local test tag}"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["serve", "--config", "/etc/model-sync/config.yaml"]
+    environment:
+      OWUI_URL: ${OWUI_URL:-http://open-webui:8080}
+      OWUI_KEY_FILE: /run/secrets/owui_key
+      SYNC_MODE: ${SYNC_MODE:-dry-run}
+    secrets:
+      - owui_key
+    volumes:
+      - model-sync-data:/data
+      - ./config.yaml:/etc/model-sync/config.yaml:ro
+    healthcheck:
+      test: ["CMD", "/app/model-sync", "health", "--state-dir", "/data"]
+      interval: 1m
+      timeout: 5s
+      retries: 3
+      start_period: 1m
+
+volumes:
+  model-sync-data: {}
+
+secrets:
+  owui_key:
+    file: ./secrets/owui_key

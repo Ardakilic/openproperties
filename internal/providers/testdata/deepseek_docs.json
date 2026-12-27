@@ -1,0 +1,11 @@
+{
+  "id": "deepseek-flash",
+  "context_window": 1048576,
+  "max_output_tokens": 393216,
+  "input_modalities": ["text", "image"],
+  "output_modalities": ["text"],
+  "effort": {
+    "supported_levels": ["low", "high", "max"],
+    "default_level": "high"
+  }
+}
