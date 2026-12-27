@@ -50,6 +50,11 @@ jobs:
       - name: Tests and coverage gate
         run: scripts/ci/test-cover.sh
 
+      - name: Check 90% coverage gate
+        uses: vladopajic/go-test-coverage@ea9375dbb658d88563d407afcf2a02463c81edea # v2.23.1
+        with:
+          config: ./.testcoverage.yml
+
       - name: Workflow and Compose validation
         run: scripts/ci/workflows.sh
 

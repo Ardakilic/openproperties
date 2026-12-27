@@ -39,7 +39,6 @@ credentials, never touches the chat path, and never deletes or disables saved re
 | Path | Purpose |
 | --- | --- |
 | `cmd/model-sync` | Thin entry point: `os.Exit(cli.Run(...))` |
-| `cmd/covercheck` | Exact 90% coverage gate CLI |
 | `internal/cli` | Commands `serve`, `run`, `health`, `version`; exit codes 0/1/2 |
 | `internal/config` | YAML loading, env overrides, defaults, validation, secret resolution |
 | `internal/owui` | Typed Open WebUI client: endpoints, retries, Retry-After, 409/401/403, redaction |
@@ -48,10 +47,10 @@ credentials, never touches the chat path, and never deletes or disables saved re
 | `internal/reconcile` | Pure planner, description/help-text generation, sync engine, pending-write protocol |
 | `internal/store` | SQLite (`modernc.org/sqlite`, pure Go) `model_state` table + embedded migrations |
 | `internal/scheduler` | Timer loop, overlap coalescing, heartbeat file, graceful shutdown |
-| `internal/covercheck` | Coverage profile parser and exact integer threshold check |
 | `migrations/0001_init.sql` | Schema source (also embedded in `internal/store/migrations`) |
 | `scripts/ci/` | CI scripts shared by `make ci` and GitHub Actions |
-| `scripts/tests/` | Workflow and Compose assertions (Go test) |
+| `scripts/tests/` | Workflow, Compose and coverage-guard assertions (Go test) |
+| `.testcoverage.yml` | go-test-coverage v2.23.1 configuration (`profile: .artifacts/coverage.out`, `threshold.total: 90`) |
 
 ## Requirements
 
@@ -168,6 +167,15 @@ features:
 | `OWUI_KEY` | — | Open WebUI API key. Takes precedence over `OWUI_KEY_FILE`. Never logged. |
 | `OWUI_KEY_FILE` | — | Path to a file containing the Open WebUI API key (trimmed). In Compose: `/run/secrets/owui_key`. |
 | `SYNC_MODE` | `dry-run` | `dry-run` (default, never writes) or `apply`. |
+
+`OWUI_KEY` takes precedence over `OWUI_KEY_FILE` when both are set
+(`internal/config/config.go:181-190`). The Compose deployment uses
+`OWUI_KEY_FILE=/run/secrets/owui_key` from the `owui_key` secret (`./secrets/owui_key`) because
+environment values are exposed in `docker inspect`, `docker compose config` and
+`/proc/<pid>/environ`, while Compose `file:` secrets are read-only bind mounts and Docker's
+recommended practice (Compose also rejects `environment:`-sourced secrets on `read_only: true`
+services). Use `OWUI_KEY` for local/CI runs. The key is read once at startup, so after rotating
+`secrets/owui_key` restart the container (`docker compose restart model-sync`).
 
 ## Deployment
 
@@ -350,7 +358,7 @@ make mod-check # go mod verify + go mod tidy -diff (no file changes)
 make fmt-check  # fail if gofmt -l prints anything
 make lint       # go vet + golangci-lint run ./... + go build ./...
 make test       # go test -count=1 -race ./...
-make cover      # race + coverage + exact 90% gate via cmd/covercheck
+make cover      # race + coverage + 90% gate via go-test-coverage
 make workflows  # actionlint + Compose validation + workflow assertion tests
 make smoke      # multi-platform build + dry-run container smoke test
 make build      # local binaries in bin/
@@ -358,22 +366,26 @@ make docker-build
 make ci         # all of the above checks (same scripts as .github/workflows/ci.yml)
 ```
 
-The exact coverage gate command used by `make cover` and CI:
+The coverage gate command used by `make cover`:
 
 ```bash
-mkdir -p .artifacts
-rm -f .artifacts/coverage.out
-go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=.artifacts/coverage.out ./...
-go tool cover -func=.artifacts/coverage.out
-go list -f '{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... > .artifacts/packages.txt
-go run ./cmd/covercheck --profile .artifacts/coverage.out --expected .artifacts/packages.txt --min 90
+scripts/ci/test-cover.sh && \
+  go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
 ```
 
-`cmd/covercheck` parses the profile with `golang.org/x/tools/cover.ParseProfiles` (which
-merges duplicate ranges), sums `NumStmt` and covered `NumStmt` (count > 0), requires
-`total > 0` and `100*covered >= min*total` using integer arithmetic, verifies every expected
-package appears in the profile, and exits non-zero on missing/malformed/empty/zero profiles.
-`go tool cover` rounds percentages and is not used for the decision.
+`scripts/ci/test-cover.sh` runs
+`go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=.artifacts/coverage.out ./...`,
+prints `go tool cover -func=.artifacts/coverage.out`, and runs
+`scripts/ci/coverage-guard.sh .artifacts/coverage.out`. The guard fails on missing, empty,
+mode-only or zero-statement profiles, which `go-test-coverage` would otherwise treat as
+passing.
+
+`vladopajic/go-test-coverage` v2.23.1 parses the profile with
+`golang.org/x/tools/cover.ParseProfiles` (which merges duplicate ranges), aggregates
+covered and total statements across packages, and enforces `threshold.total: 90` from
+`.testcoverage.yml`. It rounds the total to one decimal place, so 89.95% is shown as
+`90.0%` and passes, while 89.94% is `89.9%` and fails. CI runs the same gate via the pinned
+action `vladopajic/go-test-coverage@ea9375dbb658d88563d407afcf2a02463c81edea` (v2.23.1).
 
 Note: `make ci` includes `make smoke` which builds and runs Docker images, so it
 requires a working Docker daemon.
@@ -426,18 +438,18 @@ Recorded from the implementation session (macOS arm64, Docker 29.10.2 / OrbStack
 Compose v5.8.1, Buildx v0.39.1, Go 1.27.5, golangci-lint v2.16.0, actionlint v1.7.12):
 
 ```
-make ci                # exit 0: module, format, lint (0 issues), race tests + coverage, workflows, smoke
+make ci                # exit 0: module, format, lint (0 issues), race tests + coverage gate, workflows, smoke
 make fmt              # gofmt -w .
 make test             # go test -count=1 -race ./... : all packages ok
-make cover            # covered=2745 total=2988 percent=91.86% min=90% result=PASS
+make cover            # scripts/ci/test-cover.sh + go-test-coverage: PASS, 91.3% (2827/3098)
 make workflows        # actionlint both workflows, compose config (both files), workflow assertions, strict OpenSpec
 make smoke            # multi-platform build, dry-run container + compose up, health, zero POSTs, SIGTERM exit 0, both arch SQLite
-make build            # bin/model-sync, bin/covercheck
+make build            # bin/model-sync
 make docker-build    # local model-sync:local image
 bash scripts/ci/check-fmt.sh  # with a deliberately unformatted file: prints it and exits 1
-go run ./cmd/covercheck --profile <8999/10000 profile> --expected <pkg> --min 90
-                        # prints covered=8999 total=10000 percent=89.99% and exits 1
-openspec validate add-open-webui-model-sync --strict  # Change 'add-open-webui-model-sync' is valid, exit 0
+go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
+                        # Total test coverage: 91.3% (2827/3098), PASS exit 0
+openspec validate coverage-readme-agents --strict  # Change 'coverage-readme-agents' is valid, exit 0
 ```
 
 Behavior scenarios verified through the test suite (`go test -race ./...`):
@@ -473,6 +485,9 @@ Behavior scenarios verified through the test suite (`go test -race ./...`):
     before the multi-platform smoke test (GitHub's amd64 runners emulate linux/arm64)
   - runs the same scripts as `make ci`: `scripts/ci/check-mod.sh`, `check-fmt.sh`,
     `lint.sh`, `test-cover.sh`, `workflows.sh`, `smoke.sh`
+  - `Check 90% coverage gate` runs
+    `vladopajic/go-test-coverage@ea9375dbb658d88563d407afcf2a02463c81edea # v2.23.1`
+    with `config: ./.testcoverage.yml`
   - uploads `.artifacts/coverage.out` with
     `actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2`
 

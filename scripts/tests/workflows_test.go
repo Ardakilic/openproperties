@@ -297,9 +297,8 @@ func TestNoAlwaysOrContinueOnError(t *testing.T) {
 }
 
 func TestCoverageFailureBlocksPublish(t *testing.T) {
-	// Structural: publish needs checks; checks runs test-cover.sh which exits
-	// non-zero on a <90% profile (verified by internal/covercheck and the
-	// script's set -eu). Assert the dependency chain and script content.
+	// Structural: publish needs checks; checks runs test-cover.sh and the
+	// pinned go-test-coverage action, which exits non-zero below the threshold.
 	wf := parseYAML(t, ".github/workflows/publish-ghcr.yml")
 	jobs := wf["jobs"].(map[string]any)
 	if !dependsOn(jobs["publish"].(map[string]any)["needs"], "checks") {
@@ -309,14 +308,17 @@ func TestCoverageFailureBlocksPublish(t *testing.T) {
 		t.Fatal("promote must need publish")
 	}
 	script := readFile(t, "scripts/ci/test-cover.sh")
-	if !strings.Contains(script, "set -eu") {
-		t.Error("test-cover.sh must set -eu so failures exit non-zero")
+	for _, want := range []string{
+		"set -eu",
+		"go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=.artifacts/coverage.out ./...",
+		"scripts/ci/coverage-guard.sh .artifacts/coverage.out",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("test-cover.sh missing %q", want)
+		}
 	}
-	if !strings.Contains(script, "--min 90") {
-		t.Error("test-cover.sh must enforce --min 90")
-	}
-	if !strings.Contains(script, "go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=.artifacts/coverage.out ./...") {
-		t.Error("test-cover.sh must run the exact coverage command")
+	if strings.Contains(script, "covercheck") {
+		t.Error("test-cover.sh must not reference covercheck")
 	}
 }
 
@@ -447,12 +449,25 @@ func TestExampleConfigAndIgnoreEntries(t *testing.T) {
 	}
 }
 
-func TestCoverageGateCheckerIsTested(t *testing.T) {
-	// The checker must have tests covering the specified boundary fixtures.
-	raw := readFile(t, "internal/covercheck/covercheck_test.go")
-	for _, want := range []string{"8,999 of 10,000 fails", "9,000 of 10,000 passes", "9,001 of 10,000 passes", "0 of 0 fails", "Duplicate", "Unequal"} {
-		if !strings.Contains(raw, want) {
-			t.Errorf("covercheck tests missing %q", want)
+func TestCoverageGateConfigAndWorkflowAction(t *testing.T) {
+	// The coverage threshold lives in .testcoverage.yml and CI enforces it via
+	// the pinned go-test-coverage action.
+	cfg := readFile(t, ".testcoverage.yml")
+	for _, want := range []string{"profile: .artifacts/coverage.out", "total: 90"} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf(".testcoverage.yml missing %q", want)
 		}
+	}
+	ci := readFile(t, ".github/workflows/ci.yml")
+	for _, want := range []string{
+		"vladopajic/go-test-coverage@ea9375dbb658d88563d407afcf2a02463c81edea",
+		"config: ./.testcoverage.yml",
+	} {
+		if !strings.Contains(ci, want) {
+			t.Errorf("ci.yml missing %q", want)
+		}
+	}
+	if strings.Contains(ci, "comment-report") {
+		t.Error("ci.yml must not configure comment-report")
 	}
 }
