@@ -1,0 +1,4 @@
+# go-test-coverage configuration used by scripts/ci/test-cover.sh, make cover and CI.
+profile: .artifacts/coverage.out
+threshold:
+  total: 90

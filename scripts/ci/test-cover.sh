@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run race tests with aggregate coverage and enforce the exact 90% floor.
+# Run race tests with aggregate coverage and guard against empty/zero-statement profiles.
 set -eu
 
 cd "$(dirname "$0")/../.."
@@ -13,7 +13,5 @@ go test -count=1 -race -covermode=atomic -coverpkg=./... -coverprofile=.artifact
 echo "==> go tool cover -func=.artifacts/coverage.out"
 go tool cover -func=.artifacts/coverage.out
 
-go list -f '{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... > .artifacts/packages.txt
-
-echo "==> covercheck --min 90"
-go run ./cmd/covercheck --profile .artifacts/coverage.out --expected .artifacts/packages.txt --min 90
+echo "==> coverage-guard.sh .artifacts/coverage.out"
+scripts/ci/coverage-guard.sh .artifacts/coverage.out

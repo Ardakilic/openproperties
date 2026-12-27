@@ -23,8 +23,9 @@ lint: ## Run go vet, golangci-lint and go build
 test: ## Run all tests with the race detector
 	go test -count=1 -race ./...
 
-cover: ## Run race tests with coverage and the exact 90% gate
+cover: ## Run race tests with coverage and the 90% gate
 	@scripts/ci/test-cover.sh
+	@go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
 
 workflows: ## Validate workflows with actionlint, Compose config, workflow tests and strict OpenSpec validation
 	@scripts/ci/workflows.sh
@@ -32,10 +33,9 @@ workflows: ## Validate workflows with actionlint, Compose config, workflow tests
 openspec: ## Strictly validate active OpenSpec changes
 	@scripts/ci/openspec.sh
 
-build: ## Build local binaries
+build: ## Build the local model-sync binary
 	mkdir -p bin
 	go build -o bin/model-sync ./cmd/model-sync
-	go build -o bin/covercheck ./cmd/covercheck
 
 docker-build: ## Build the local Docker image
 	docker build -t model-sync:local .
