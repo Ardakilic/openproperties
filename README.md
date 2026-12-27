@@ -369,8 +369,8 @@ make ci         # all of the above checks (same scripts as .github/workflows/ci.
 The coverage gate command used by `make cover`:
 
 ```bash
-scripts/ci/test-cover.sh
-go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
+scripts/ci/test-cover.sh && \
+  go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
 ```
 
 `scripts/ci/test-cover.sh` runs

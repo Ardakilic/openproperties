@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Provides reusable read-only quality checks on pull requests, an exact unrounded aggregate Go statement coverage gate, and commit-gated multi-platform GHCR publication that promotes `latest` only for the current main tip.
+Provides reusable read-only quality checks on pull requests, an aggregate Go statement coverage gate using go-test-coverage that rounds to one decimal (accepting 8,995 of 10,000 covered statements), and commit-gated multi-platform GHCR publication that promotes `latest` only for the current main tip.
 
 ## Requirements
 
