@@ -44,7 +44,6 @@ type EngineOptions struct {
 	Connections          map[string]ConnectionConfig
 	ExtraListConnections []string
 	ApplyAllowlist       []string
-	ApplyAllMappedModels bool
 	MaxWritesPerRun      int
 	NewModelAccessGrants []map[string]any
 	Features             Features
@@ -223,7 +222,6 @@ func (e *Engine) Run(ctx context.Context) RunResult {
 	policy := Policy{
 		Apply:           e.isApply(),
 		ApplyAllowlist:  map[string]bool{},
-		ApplyAllMapped:  e.Opts.ApplyAllMappedModels,
 		MaxWritesPerRun: e.Opts.MaxWritesPerRun,
 	}
 	for _, id := range e.Opts.ApplyAllowlist {
@@ -841,7 +839,6 @@ func (e *Engine) replanWith(ctx context.Context, current *Decision, facts provid
 	policy := Policy{
 		Apply:           true,
 		ApplyAllowlist:  map[string]bool{},
-		ApplyAllMapped:  e.Opts.ApplyAllMappedModels,
 		MaxWritesPerRun: e.Opts.MaxWritesPerRun,
 	}
 	for _, id := range e.Opts.ApplyAllowlist {

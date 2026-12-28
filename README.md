@@ -124,7 +124,6 @@ connections:
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
   zai-prod: {prefix: zai, catalog: zai, adapter: zai}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 new_model_access_grants: []
 features:
   reasoning_controls: true
@@ -146,8 +145,7 @@ features:
 | `max_writes_per_run` | `25` | Maximum model create/update writes per cycle; the rest are reported skipped. |
 | `extra_list_connections` | `[]` | Connection keys that get a secondary `GET /openai/models/{urlIdx}` bulk lookup when the live row lacks provider fields. `urlIdx` is resolved fresh each run. |
 | `connections.<key>` | — | Map of connection key → `{prefix, catalog, adapter}`. `prefix` is the Open WebUI connection Prefix ID without the dot (must be unique, no dot). `catalog` is one of `openrouter`, `opencode`, `deepseek`, `zai`, `zai-coding-plan`. `adapter` is one of `openrouter`, `opencode`, `deepseek`, `zai`. Optional `api_type` (default `chat-completions`); DeepSeek with `responses` is rejected as an unsupported protocol. |
-| `apply_allowlist` | `[]` | Open WebUI model IDs (`prefix.upstream-id`) that may be written in apply mode. |
-| `apply_all_mapped_models` | `false` | In apply mode, allow writing all mapped models on configured connections without listing them. In apply mode an empty allowlist with this false fails closed (exit 2). |
+| `apply_allowlist` | `[]` | Open WebUI model IDs (`prefix.upstream-id`) that may be written in apply mode. An empty list allows all mapped models on configured connections; a non-empty list restricts writes to the listed IDs. |
 | `new_model_access_grants` | `[]` | Optional access grants included in created overrides (`POST /api/v1/models/create`). Empty keeps new overrides private. Existing grants are never changed on update. |
 | `features.reasoning_controls` | `false` | Manage `params.model_controls.catalogThinking`. |
 | `features.context_description_if_empty` | `false` | Fill an absent/blank `meta.description` with capacity text. |
@@ -159,6 +157,82 @@ features:
 | `safety_margin` | `8192` | Safety margin used by compaction calculation. |
 | `compaction_global_cap` | `80000` | Cap for the computed compaction threshold (matches Open WebUI's default token threshold). |
 
+> **Migration note:** `apply_all_mapped_models` was removed. Unknown YAML keys are ignored,
+> so remove it from old configs. An old config with `apply_allowlist: []` and
+> `apply_all_mapped_models: false` previously exited 2 in apply mode; it now applies to all
+> mapped models on configured connections. Keep a non-empty `apply_allowlist` for a
+> controlled pilot; `SYNC_MODE` still defaults to `dry-run`, and `max_writes_per_run` and the
+> mass-change guard remain in force.
+
+### Populated example (dummy values)
+
+Open WebUI connections (Admin → Settings → Connections) use these prefix IDs; the worker
+`connections` map must use the same prefixes. Provider API keys are stored only in Open
+WebUI and are placeholders here:
+
+| Open WebUI connection / prefix | Base URL | API key (dummy) |
+| --- | --- | --- |
+| `or` (OpenRouter) | `https://openrouter.ai/api/v1` | `sk-or-v1-REPLACE_ME` |
+| `zen` (OpenCode Zen/Models) | `https://opencode.ai/inference/openai/v1` | `oc_sk_REPLACE_ME` |
+| `ds` (DeepSeek) | `https://api.deepseek.com` | `sk-deepseek-REPLACE_ME` |
+| `zai` (Z.ai) | `https://api.z.ai/api/paas/v4` | `zai-REPLACE_ME` |
+
+Matching `config.yaml` (dummy values; `api_type` defaults to `chat-completions`):
+
+```yaml
+instance: home
+state_dir: /data
+poll_interval: 1h
+catalog_ttl: 24h
+max_writes_per_run: 25
+extra_list_connections: []
+connections:
+  or-prod: {prefix: or, catalog: openrouter, adapter: openrouter, api_type: chat-completions}
+  zen-prod: {prefix: zen, catalog: opencode, adapter: opencode}
+  ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
+  zai-prod: {prefix: zai, catalog: zai, adapter: zai}
+apply_allowlist: ["ds.deepseek-flash", "or.z-ai/glm-5.3"]
+new_model_access_grants:
+  - {principal_type: user, principal_id: u1, permission: read}
+features:
+  reasoning_controls: true
+  context_description_if_empty: true
+  context_help_on_managed_controls: true
+  require_native_context_display: false
+  manage_vision: true
+  manage_compaction: false
+```
+
+The worker's `connections` section has no `api_key` field because Open WebUI holds the
+provider credentials; they never appear in `config.yaml`.
+
+### Minimal "import everything missing" config
+
+To enroll every mapped model from one connection (for example DeepSeek), dry-run first and
+then apply with an empty allowlist:
+
+```yaml
+instance: home
+state_dir: /data
+connections:
+  ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
+apply_allowlist: []
+features:
+  reasoning_controls: true
+  context_description_if_empty: true
+```
+
+```bash
+SYNC_MODE=dry-run docker compose up -d model-sync
+docker compose logs --tail=100 model-sync
+SYNC_MODE=apply docker compose up -d model-sync
+```
+
+An empty `apply_allowlist` in apply mode allows all mapped models on configured connections
+(bounded by `max_writes_per_run` and the mass-change guard); a non-empty list restricts
+writes to the listed Open WebUI IDs. Add `new_model_access_grants` if created overrides
+should be visible to regular users.
+
 ### Environment variables
 
 | Variable | Default | Description |
@@ -167,6 +241,8 @@ features:
 | `OWUI_KEY` | — | Open WebUI API key. Takes precedence over `OWUI_KEY_FILE`. Never logged. |
 | `OWUI_KEY_FILE` | — | Path to a file containing the Open WebUI API key (trimmed). In Compose: `/run/secrets/owui_key`. |
 | `SYNC_MODE` | `dry-run` | `dry-run` (default, never writes) or `apply`. |
+| `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn` or `error` (case-insensitive). Logs are structured `log/slog` records on stdout. Invalid values exit 2 at startup. |
+| `LOG_FORMAT` | `text` | Log format: `text` (default `time=... level=INFO msg=...`) or `json` (one JSON object per line on stdout). Invalid values exit 2 at startup. |
 
 `OWUI_KEY` takes precedence over `OWUI_KEY_FILE` when both are set
 (`internal/config/config.go:181-190`). The Compose deployment uses
@@ -188,7 +264,7 @@ services). Use `OWUI_KEY` for local/CI runs. The key is read once at startup, so
 - `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`
 - `command: ["serve", "--config", "/etc/model-sync/config.yaml"]`
 - environment `OWUI_URL` (default `http://open-webui:8080`), `OWUI_KEY_FILE=/run/secrets/owui_key`,
-  `SYNC_MODE` (default `dry-run`)
+  `SYNC_MODE` (default `dry-run`), `LOG_LEVEL` (default `info`), `LOG_FORMAT` (default `text`)
 - secret `owui_key` from `./secrets/owui_key`
 - volumes `model-sync-data:/data` and `./config.yaml:/etc/model-sync/config.yaml:ro`
 - healthcheck `["CMD", "/app/model-sync", "health", "--state-dir", "/data"]` every 1m,
@@ -263,8 +339,8 @@ unhealthy: the failure appears in logs, the run summary and `last_run_status`.
 5. Verify the generated control and capacity text in the Open WebUI admin UI and from a
    regular user account (a newly created override is private unless `new_model_access_grants`
    is set).
-6. Clear `apply_allowlist` and set `apply_all_mapped_models: true` to enroll new models
-   automatically on the configured connections. **Restart the existing container after
+6. Clear `apply_allowlist` to enroll new models automatically on the configured connections
+   (an empty list allows all mapped models in apply mode). **Restart the existing container after
    editing `config.yaml`** (`SYNC_MODE=apply docker compose up -d --force-recreate model-sync` or
    `docker compose restart model-sync`): `config.yaml` is loaded once at `serve` startup
    and copied into the engine, so running cycles do not pick up configuration changes.
@@ -544,7 +620,7 @@ definitions) are asserted by `scripts/tests/workflows_test.go` and `actionlint`.
 | Startup exits with status 2 and a secret file error | `OWUI_KEY_FILE` is missing, empty or not readable by UID 10001 | Make the secret file readable by the container user (for native Linux: `sudo chown 10001:10001 secrets/owui_key`, mode 600). This happens before any HTTP request and is distinct from an HTTP 401/403 response below. |
 | HTTP 401/403 on `/api/models` or `/api/v1/models/all` | Missing/invalid `OWUI_KEY`/`OWUI_KEY_FILE`, non-admin key, or Open WebUI API key endpoint restrictions | Use an admin-owned key, check the secret file content; `/api/v1/models/all` is admin-only. The worker stops writing and exits 1. |
 | HTTP 401/403 on `/api/v1/models/model` | The admin user has `BYPASS_ADMIN_ACCESS_CONTROL=false`, or the record is not writable | Enable bypass or grant write access; the model is skipped with an error. |
-| A model is discovered but never changed | Prefix mismatch, model not in `apply_allowlist`, or `apply_all_mapped_models: false`, or `SYNC_MODE=dry-run` | Check `dry-run plan` log reasons and `unresolved` count; verify `connections.<key>.prefix` matches the Open WebUI Prefix ID exactly (no dot). |
+| A model is discovered but never changed | Prefix mismatch, model not in a non-empty `apply_allowlist`, or `SYNC_MODE=dry-run` | Check `dry-run plan` log reasons and `unresolved` count; verify `connections.<key>.prefix` matches the Open WebUI Prefix ID exactly (no dot). |
 | "model has no saved record" / create is skipped | Model is a preset (`base_model_id` set), disabled, or lacked native fields | Check the reasons; only unsaved base models with an eligible owned field are created |
 | "pre-existing control preserved" / "existing description preserved" | A saved control at `catalogThinking`, reasoning-driving params (`reasoning`, `reasoning_effort`, `thinking`) or a description already existed before the worker managed it | On first encounter the worker never claims existing fields. Edit or remove the pre-existing value in Open WebUI admin if you want the worker to manage it. |
 | `conflicted` models | An operator changed or removed a value the worker owned since its last verified write | The worker preserves the operator value and reports `conflict`. To let the worker take over again, revert the value to the worker's last applied value (shown in `managed_json.last_applied`). Note that removing the ownership entry from `sync.sqlite3` alone does not resume management of a populated control/description: with no ownership the worker treats the existing value as pre-existing and preserves it. To adopt a different value, edit the field in the Open WebUI admin UI first. |

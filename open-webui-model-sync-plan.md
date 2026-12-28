@@ -300,7 +300,7 @@ secrets:
     file: ./secrets/owui_key
 ```
 
-Proposed root `config.yaml` for four example connections follows. Use the actual connection prefixes. Empty allowlists in apply mode must fail closed unless a separate explicit all-models policy is enabled.
+Proposed root `config.yaml` for four example connections follows. Use the actual connection prefixes. In apply mode an empty `apply_allowlist` allows all mapped models on configured connections; a non-empty list restricts writes to the listed IDs.
 
 ```yaml
 instance: home
@@ -315,7 +315,6 @@ connections:
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
   zai-prod: {prefix: zai, catalog: zai, adapter: zai}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 features:
   reasoning_controls: true
   context_description_if_empty: true
@@ -325,7 +324,7 @@ features:
   manage_compaction: false
 ```
 
-The pilot allowlist limits writes only. After validating one model per route, clear the pilot list and set `apply_all_mapped_models: true` to enroll new models automatically on the four approved connections. Treat an empty pilot list with the flag off as no permission to write. `extra_list_connections` contains only connection keys that demonstrably benefit from a second bulk lookup.
+The pilot allowlist limits writes only. After validating one model per route, clear the pilot list to enroll new models automatically on the four approved connections (an empty allowlist allows all mapped models, bounded by `max_writes_per_run` and the mass-change guard). `extra_list_connections` contains only connection keys that demonstrably benefit from a second bulk lookup.
 
 Use a single worker and local persistent storage. Initialize the mounted volume for the non-root user and verify access to the mounted secret. Store the catalog and SQLite files only on this private volume. If using an external display transformer, publish only the sanitized JSON map to a second volume mounted read-only by the transformer. Never share the SQLite volume with the proxy. Keep health checks local and lightweight. The health command should examine a scheduler heartbeat, with upstream failures visible in the run report. Retry a temporarily unavailable Open WebUI at startup. Handle SIGTERM cleanly.
 

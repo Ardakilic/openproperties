@@ -460,17 +460,16 @@ func TestAllowlistVsAllMapped(t *testing.T) {
 	if d.Action != ActionUpdate || !d.WriteAllowed {
 		t.Fatalf("allowlisted should update: %+v", d)
 	}
-	// all mapped -> update
-	in.Policy = Policy{Apply: true, ApplyAllMapped: true, MaxWritesPerRun: 25}
+	// empty allowlist -> update (all mapped allowed)
+	in.Policy = Policy{Apply: true, MaxWritesPerRun: 25}
 	d = Plan(in)
 	if d.Action != ActionUpdate || !d.WriteAllowed {
-		t.Fatalf("all mapped should update: %+v", d)
+		t.Fatalf("empty allowlist should update: %+v", d)
 	}
-	// empty allowlist with all mapped false -> skip
 	in.Policy = applyPolicy()
 	d = Plan(in)
-	if d.Action != ActionSkip {
-		t.Fatalf("empty allowlist should skip: %+v", d)
+	if d.Action != ActionUpdate || !d.WriteAllowed {
+		t.Fatalf("empty allowlist should update: %+v", d)
 	}
 }
 
@@ -1165,9 +1164,9 @@ func TestSummarizeAndSummaryString(t *testing.T) {
 	if !p.IsAllowed("x") || p.IsAllowed("y") {
 		t.Error("allowlist policy wrong")
 	}
-	p = Policy{Apply: true, ApplyAllMapped: true}
+	p = Policy{Apply: true}
 	if !p.IsAllowed("anything") {
-		t.Error("all-mapped should allow anything")
+		t.Error("empty allowlist should allow anything")
 	}
 }
 

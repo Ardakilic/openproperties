@@ -28,7 +28,6 @@ connections:
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
   zai-prod: {prefix: zai, catalog: zai, adapter: zai}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 features:
   reasoning_controls: true
   context_description_if_empty: true
@@ -224,12 +223,6 @@ func TestValidationErrors(t *testing.T) {
 			wantSub: "unknown sync mode",
 		},
 		{
-			name:    "apply empty allowlist",
-			yaml:    "connections:\n  a: {prefix: a, catalog: openrouter, adapter: openrouter}\napply_allowlist: []\napply_all_mapped_models: false\n",
-			env:     map[string]string{"SYNC_MODE": "apply"},
-			wantSub: "apply mode requires",
-		},
-		{
 			name:    "extra list unknown connection",
 			yaml:    "extra_list_connections: [nope]\nconnections:\n  a: {prefix: a, catalog: openrouter, adapter: openrouter}\n",
 			wantSub: "extra_list_connections",
@@ -270,7 +263,7 @@ func TestValidationErrors(t *testing.T) {
 	}
 }
 
-func TestApplyModeWithAllowlistOrAllMapped(t *testing.T) {
+func TestApplyModeWithAllowlistOrEmpty(t *testing.T) {
 	cfg, err := Load([]byte(sampleYAML), envMap(map[string]string{"SYNC_MODE": "apply", "OWUI_KEY": "k"}))
 	if err != nil {
 		t.Fatalf("apply with allowlist failed: %v", err)
@@ -279,13 +272,40 @@ func TestApplyModeWithAllowlistOrAllMapped(t *testing.T) {
 		t.Fatal("mode not apply")
 	}
 	yaml := strings.Replace(sampleYAML, "apply_allowlist: [\"ds.deepseek-flash\"]", "apply_allowlist: []", 1)
-	yaml = strings.Replace(yaml, "apply_all_mapped_models: false", "apply_all_mapped_models: true", 1)
 	cfg, err = Load([]byte(yaml), envMap(map[string]string{"SYNC_MODE": "apply", "OWUI_KEY": "k"}))
 	if err != nil {
-		t.Fatalf("apply with all mapped failed: %v", err)
+		t.Fatalf("apply with empty allowlist failed: %v", err)
 	}
-	if !cfg.ApplyAllMappedModels {
-		t.Fatal("all mapped not set")
+	if len(cfg.ApplyAllowlist) != 0 {
+		t.Fatalf("allowlist = %+v", cfg.ApplyAllowlist)
+	}
+}
+
+func TestLogLevelAndFormat(t *testing.T) {
+	minimal := "connections:\n  a: {prefix: a, catalog: openrouter, adapter: openrouter}\n"
+	cfg, err := Load([]byte(minimal), envMap(map[string]string{"OWUI_KEY": "k"}))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogLevel != "info" || cfg.LogFormat != "text" {
+		t.Fatalf("log defaults = %q %q", cfg.LogLevel, cfg.LogFormat)
+	}
+	cfg, err = Load([]byte(minimal), envMap(map[string]string{
+		"OWUI_KEY": "k", "LOG_LEVEL": " DEBUG ", "LOG_FORMAT": "JSON",
+	}))
+	if err != nil {
+		t.Fatalf("Load with overrides: %v", err)
+	}
+	if cfg.LogLevel != "debug" || cfg.LogFormat != "json" {
+		t.Fatalf("log overrides = %q %q", cfg.LogLevel, cfg.LogFormat)
+	}
+	_, err = Load([]byte(minimal), envMap(map[string]string{"OWUI_KEY": "k", "LOG_LEVEL": "verbose"}))
+	if err == nil || !strings.Contains(err.Error(), "LOG_LEVEL") {
+		t.Fatalf("invalid LOG_LEVEL error = %v", err)
+	}
+	_, err = Load([]byte(minimal), envMap(map[string]string{"OWUI_KEY": "k", "LOG_FORMAT": "xml"}))
+	if err == nil || !strings.Contains(err.Error(), "LOG_FORMAT") {
+		t.Fatalf("invalid LOG_FORMAT error = %v", err)
 	}
 }
 
@@ -350,6 +370,28 @@ func TestDurationMarshal(t *testing.T) {
 	v, err := d.MarshalYAML()
 	if err != nil || v != "2h0m0s" {
 		t.Fatalf("MarshalYAML = %v, %v", v, err)
+	}
+}
+
+func TestReadmeConfigExamplesParse(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := strings.Split(string(data), "```yaml\n")
+	parsed := 0
+	for _, block := range blocks[1:] {
+		body, _, ok := strings.Cut(block, "```")
+		if !ok || !strings.Contains(body, "connections:") {
+			continue
+		}
+		if _, err := Load([]byte(body), envMap(map[string]string{"OWUI_KEY": "k"})); err != nil {
+			t.Errorf("README YAML block failed to load: %v\n%s", err, body)
+		}
+		parsed++
+	}
+	if parsed < 3 {
+		t.Fatalf("parsed %d README config examples, want at least 3", parsed)
 	}
 }
 

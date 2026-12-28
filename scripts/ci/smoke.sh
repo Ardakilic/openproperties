@@ -182,7 +182,6 @@ max_writes_per_run: 25
 connections:
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 features:
   reasoning_controls: true
   context_description_if_empty: true

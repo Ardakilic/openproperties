@@ -52,7 +52,6 @@ const (
 type Policy struct {
 	Apply           bool
 	ApplyAllowlist  map[string]bool
-	ApplyAllMapped  bool
 	MaxWritesPerRun int
 	MassChangeMin   int
 	MassChangeRatio float64

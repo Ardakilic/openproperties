@@ -26,7 +26,7 @@ func TestEngineMissingModelMarkedStaleAfterRepeatedPolls(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.MinStalePolls = 3
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
@@ -107,7 +107,7 @@ func TestEngineExtraListConnectionsFillsUnknownFields(t *testing.T) {
 		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
 		owui.WithMaxAttempts(1),
 	)
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.ExtraListConnections = []string{"or-prod"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -135,7 +135,7 @@ func TestEngineExtraListConnectionsSkippedWhenProviderFieldsPresent(t *testing.T
 	ctx := context.Background()
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "d"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.ExtraListConnections = []string{"or-prod"}
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -156,7 +156,7 @@ func TestEngineExtraListConnectionErrorContinues(t *testing.T) {
 	})
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "d"}))
 	// Fake /openai/models/ returns empty data by default.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.ExtraListConnections = []string{"or-prod"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -175,7 +175,7 @@ func TestEngineOwnedControlRetainedWhenMetadataUnknown(t *testing.T) {
 	// First sync with known OpenRouter data.
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -269,7 +269,7 @@ func TestEngineSourceChangeRefreshesProvenanceWithoutWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Catalog = cat
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
@@ -304,7 +304,7 @@ func TestEngineProviderDescriptionWithdrawsGeneratedDescription(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -341,7 +341,7 @@ func TestEngineProviderDescriptionPreservesOperatorEditedGenerated(t *testing.T)
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -393,7 +393,7 @@ func TestEngineAmbiguousWriteFailureLeavesPendingAndRecovers(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &failOnceClient{reconcileAPIClient: e.Client, failures: 1}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -441,7 +441,7 @@ func TestEngineEmptyCatalogContinuesWithoutControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Catalog = cat
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -480,7 +480,7 @@ func TestEnginePublicCheckMismatchesAreLoggedNotFatal(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	// Public list returns a row with no control -> mismatch warning path.
 	e.Client = &publicListClient{reconcileAPIClient: e.Client, public: []owui.LiveModel{
 		{ID: "ds.deepseek-flash", Info: map[string]any{"params": map[string]any{}}},
@@ -497,7 +497,7 @@ func TestEnginePublicCheckMismatchesAreLoggedNotFatal(t *testing.T) {
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
 	h.fake.resetRequests()
-	e2 := h.engine("apply", nil, true)
+	e2 := h.engine("apply", nil)
 	e2.Client = &publicListClient{reconcileAPIClient: e2.Client, public: []owui.LiveModel{
 		{ID: "ds.deepseek-flash", Info: map[string]any{"params": map[string]any{
 			"model_controls": map[string]any{"catalogThinking": map[string]any{
@@ -515,7 +515,7 @@ func TestEnginePublicCheckMismatchesAreLoggedNotFatal(t *testing.T) {
 	}
 	// Model missing from public list.
 	h.fake.resetRequests()
-	e3 := h.engine("apply", nil, true)
+	e3 := h.engine("apply", nil)
 	e3.Client = &publicListClient{reconcileAPIClient: e3.Client, public: []owui.LiveModel{}}
 	res = e3.Run(ctx)
 	if res.ExitError {
@@ -529,7 +529,7 @@ func TestEngineDiscoveryFailureMarksOwnedStaleAndRetainsValues(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -584,13 +584,13 @@ func TestEngineDryRunOnExistingStatePreservesOwnershipAndStatus(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("apply run: %s", res.ExitReason)
 	}
 	before, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
 	h.fake.resetRequests()
-	dry := h.engine("dry-run", nil, true)
+	dry := h.engine("dry-run", nil)
 	res := dry.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("dry run: %s", res.ExitReason)
@@ -645,7 +645,7 @@ func TestEngineExtraListFetchedOncePerURLIdx(t *testing.T) {
 		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
 		owui.WithMaxAttempts(1),
 	)
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.ExtraListConnections = []string{"or-prod"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -692,7 +692,7 @@ func TestEngineExtraListDoesNotAddUnknownModels(t *testing.T) {
 		owui.WithSleep(func(ctx context.Context, d time.Duration) error { return nil }),
 		owui.WithMaxAttempts(1),
 	)
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.ExtraListConnections = []string{"or-prod"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -712,7 +712,7 @@ func TestEngineMissingOwnedRecordDoesNotCreate(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	// First apply creates an owned record.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -762,7 +762,7 @@ func TestEngineUnownedLiveModelStillCreates(t *testing.T) {
 	defer h.close()
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -779,7 +779,7 @@ func TestEngineRecoveryWithdrawalRemovesOwnership(t *testing.T) {
 	h.fake.setLive(dsLive("deepseek-flash"))
 	// Start with a blank description so the first apply takes ownership of it.
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -817,7 +817,7 @@ func TestEngineRecoveryWithdrawalRemovesOwnership(t *testing.T) {
 	}
 	// Restart engine so recovery runs.
 	h.restart()
-	e2 := h.engine("apply", nil, true)
+	e2 := h.engine("apply", nil)
 	res := e2.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run2: %s", res.ExitReason)
@@ -865,7 +865,7 @@ func TestEngineRecoveryUpdatesExistingEntryPreservingOriginal(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.restart()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if err := e.recoverPending(ctx, h.now); err != nil {
 		t.Fatalf("recoverPending: %v", err)
 	}
@@ -889,7 +889,7 @@ func TestEngineReadbackFailurePersistsErrorAndKeepsPending(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &failReadbackClient{reconcileAPIClient: e.Client}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -938,7 +938,7 @@ func TestEnginePreWriteErrorUpsertsObservationWithoutRow(t *testing.T) {
 	// The pre-create GetSaved fails with a network error before BeginPending runs,
 	// so executeWrite returns an error without ever committing pending_json. The
 	// run-level error handler must still upsert an error observation row.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &failCreateClient{reconcileAPIClient: e.Client}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -978,7 +978,7 @@ func TestEnginePreCreateConflictUpsertsRow(t *testing.T) {
 	h.fake.setLive(dsLive("deepseek-flash"))
 	// No saved record at ListSaved; record appears before create -> conflict,
 	// and the state row must exist even though none existed before.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &appearingClient{APIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -1002,7 +1002,7 @@ func TestEngineMissingModelsCountedInSummary(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.MinStalePolls = 1
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
@@ -1027,7 +1027,7 @@ func TestEngineNonWriteUpdateDoesNotModifyManaged(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", []string{"ds.deepseek-flash"}, false)
+	e := h.engine("apply", []string{"ds.deepseek-flash"})
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1082,7 +1082,7 @@ func TestEngineNonWriteWithdrawalDoesNotModifyManaged(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": ""}))
-	e := h.engine("apply", []string{"ds.deepseek-flash"}, false)
+	e := h.engine("apply", []string{"ds.deepseek-flash"})
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1143,7 +1143,7 @@ func TestEngineRecoveryDoesNotClaimOperatorValueWithoutWorkerHistory(t *testing.
 	rec["params"].(map[string]any)["model_controls"] = map[string]any{"catalogThinking": desired}
 	h.fake.setSaved("ds.deepseek-flash", rec)
 	h.restart()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1194,7 +1194,7 @@ func TestEngineRecoveryHistoryLookupFailureLeavesPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.restart()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &failHistoryClient{reconcileAPIClient: e.Client}
 	if err := e.recoverPending(ctx, h.now); err != nil {
 		t.Fatalf("recoverPending: %v", err)
@@ -1221,7 +1221,7 @@ func TestEngineAmbiguousThenPermissionKeepsPending(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &ambiguousThenPermissionClient{reconcileAPIClient: e.Client}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -1286,7 +1286,7 @@ func TestEngineAmbiguousNetworkThenPermissionThroughRealClientKeepsPending(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = client
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -1310,7 +1310,7 @@ func TestEngineWritePayloadPreservesOptionOrder(t *testing.T) {
 	ctx := context.Background()
 	// Create path: raw JSON body must list options in off,max,high,low order.
 	h.fake.setLive(dsLive("deepseek-flash"))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("create run: %s", res.ExitReason)
 	}
@@ -1365,7 +1365,7 @@ func TestEngineReplansOnContentChangeWithSameTimestamp(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1424,7 +1424,7 @@ func TestEngineReadbackTreatsOmittedDisplayMenuAsEqual(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	// Simulate Open WebUI's ModelControl.exclude_if: display:menu is omitted on readback.
 	e.Client = &omitDisplayClient{reconcileAPIClient: e.Client}
 	res := e.Run(ctx)
@@ -1489,7 +1489,7 @@ func TestEngineRecoveryTreatsOmittedDisplayMenuAsEqual(t *testing.T) {
 	}
 	h.fake.seedWorkerHistory("ds.deepseek-flash", 1)
 	h.restart()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if err := e.recoverPending(ctx, h.now); err != nil {
 		t.Fatalf("recoverPending: %v", err)
 	}

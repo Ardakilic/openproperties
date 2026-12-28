@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,7 +29,7 @@ func TestEngineFromConfigErrors(t *testing.T) {
 	// Invalid URL
 	cfg := base
 	cfg.OWUIURL = "not-a-url"
-	if _, _, err := engineFromConfig(&cfg, newLogger(&bytes.Buffer{})); err == nil {
+	if _, _, err := engineFromConfig(&cfg, newLogger(&bytes.Buffer{}, slog.LevelInfo, "text")); err == nil {
 		t.Error("expected error for invalid URL")
 	}
 	// State dir is a file -> store open fails
@@ -39,17 +40,39 @@ func TestEngineFromConfigErrors(t *testing.T) {
 	}
 	cfg = base
 	cfg.StateDir = file
-	if _, _, err := engineFromConfig(&cfg, newLogger(&bytes.Buffer{})); err == nil {
+	if _, _, err := engineFromConfig(&cfg, newLogger(&bytes.Buffer{}, slog.LevelInfo, "text")); err == nil {
 		t.Error("expected error for invalid state dir")
 	}
 	// Success
-	eng, st, err := engineFromConfig(&base, newLogger(&bytes.Buffer{}))
+	eng, st, err := engineFromConfig(&base, newLogger(&bytes.Buffer{}, slog.LevelInfo, "text"))
 	if err != nil {
 		t.Fatalf("engineFromConfig: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 	if eng.Client == nil || eng.Catalog == nil || eng.Store == nil {
 		t.Error("engine not wired")
+	}
+}
+
+func TestNewLoggerLevelsAndFormats(t *testing.T) {
+	for in, want := range map[string]slog.Level{
+		"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn,
+		"error": slog.LevelError, "other": slog.LevelInfo,
+	} {
+		if got := parseLogLevel(in); got != want {
+			t.Errorf("parseLogLevel(%q) = %v, want %v", in, got, want)
+		}
+	}
+	for _, format := range []string{"text", "json", "other"} {
+		var buf bytes.Buffer
+		logger := newLogger(&buf, slog.LevelDebug, format)
+		logger.Debug("hello", "k", "v")
+		if !strings.Contains(buf.String(), "hello") || !strings.Contains(buf.String(), "v") {
+			t.Errorf("%s logger output = %q", format, buf.String())
+		}
+		if (format == "json") != strings.HasPrefix(strings.TrimSpace(buf.String()), "{") {
+			t.Errorf("%s logger wrong format: %q", format, buf.String())
+		}
 	}
 }
 
@@ -150,7 +173,7 @@ func TestServeLoopCycleStatuses(t *testing.T) {
 	engCfg.Features.ContextDescriptionIfEmpty = true
 	engCfg.Features.ContextHelpOnManagedControls = true
 	engCfg.ApplyAllowlist = []string{"ds.deepseek-flash"}
-	eng, st, err := engineFromConfig(&engCfg, newLogger(&bytes.Buffer{}))
+	eng, st, err := engineFromConfig(&engCfg, newLogger(&bytes.Buffer{}, slog.LevelInfo, "text"))
 	if err != nil {
 		t.Fatal(err)
 	}

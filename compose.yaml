@@ -15,6 +15,8 @@ services:
       OWUI_URL: ${OWUI_URL:-http://open-webui:8080}
       OWUI_KEY_FILE: /run/secrets/owui_key
       SYNC_MODE: ${SYNC_MODE:-dry-run}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
     secrets:
       - owui_key
     volumes:
