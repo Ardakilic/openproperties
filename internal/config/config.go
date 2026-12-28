@@ -88,13 +88,14 @@ type Config struct {
 	ExtraListConnections []string              `yaml:"extra_list_connections"`
 	Connections          map[string]Connection `yaml:"connections"`
 	ApplyAllowlist       []string              `yaml:"apply_allowlist"`
-	ApplyAllMappedModels bool                  `yaml:"apply_all_mapped_models"`
 	NewModelAccessGrants []map[string]any      `yaml:"new_model_access_grants"`
 	Features             Features              `yaml:"features"`
 
 	// Runtime settings populated from the environment.
-	OWUIURL string `yaml:"-"`
-	Mode    Mode   `yaml:"-"`
+	OWUIURL   string `yaml:"-"`
+	Mode      Mode   `yaml:"-"`
+	LogLevel  string `yaml:"-"`
+	LogFormat string `yaml:"-"`
 	// ReplyReserve and SafetyMargin are token budgets for opt-in compaction.
 	ReplyReserve int `yaml:"reply_reserve"`
 	SafetyMargin int `yaml:"safety_margin"`
@@ -115,6 +116,8 @@ const (
 	DefaultReplyReserve    = 32768
 	DefaultSafetyMargin    = 8192
 	DefaultCompactionCap   = 80000
+	DefaultLogLevel        = "info"
+	DefaultLogFormat       = "text"
 )
 
 // Default returns a Config with defaults applied.
@@ -131,6 +134,8 @@ func Default() Config {
 		ReplyReserve:         DefaultReplyReserve,
 		SafetyMargin:         DefaultSafetyMargin,
 		CompactionGlobalCap:  DefaultCompactionCap,
+		LogLevel:             DefaultLogLevel,
+		LogFormat:            DefaultLogFormat,
 	}
 }
 
@@ -173,6 +178,12 @@ func Load(data []byte, env Getenv) (*Config, error) {
 		mode = strings.ToLower(strings.TrimSpace(v))
 	}
 	cfg.Mode = Mode(mode)
+	if v, ok := env("LOG_LEVEL"); ok && strings.TrimSpace(v) != "" {
+		cfg.LogLevel = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v, ok := env("LOG_FORMAT"); ok && strings.TrimSpace(v) != "" {
+		cfg.LogFormat = strings.ToLower(strings.TrimSpace(v))
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -258,8 +269,15 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Sprintf("extra_list_connections references unknown connection %q", extra))
 		}
 	}
-	if c.Mode == ModeApply && len(c.ApplyAllowlist) == 0 && !c.ApplyAllMappedModels {
-		errs = append(errs, "apply mode requires a non-empty apply_allowlist or apply_all_mapped_models: true")
+	switch c.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		errs = append(errs, fmt.Sprintf("unsupported LOG_LEVEL %q (expected debug, info, warn or error)", c.LogLevel))
+	}
+	switch c.LogFormat {
+	case "text", "json":
+	default:
+		errs = append(errs, fmt.Sprintf("unsupported LOG_FORMAT %q (expected text or json)", c.LogFormat))
 	}
 	if c.ReplyReserve < 0 || c.SafetyMargin < 0 {
 		errs = append(errs, "reply_reserve and safety_margin must not be negative")

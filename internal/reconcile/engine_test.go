@@ -515,7 +515,7 @@ func (h *harness) close() {
 	}
 }
 
-func (h *harness) engine(mode string, allow []string, allMapped bool) *Engine {
+func (h *harness) engine(mode string, allow []string) *Engine {
 	return &Engine{
 		Client:  h.client,
 		Catalog: h.cat,
@@ -529,11 +529,10 @@ func (h *harness) engine(mode string, allow []string, allMapped bool) *Engine {
 				"ds-prod":  {Prefix: "ds", Catalog: providers.CatalogDeepSeek, Adapter: providers.AdapterDeepSeek},
 				"zai-prod": {Prefix: "zai", Catalog: providers.CatalogZai, Adapter: providers.AdapterZai},
 			},
-			ApplyAllowlist:       allow,
-			ApplyAllMappedModels: allMapped,
-			MaxWritesPerRun:      25,
-			Features:             defaultFeatures(),
-			Now:                  func() time.Time { return time.Unix(h.now, 0) },
+			ApplyAllowlist:  allow,
+			MaxWritesPerRun: 25,
+			Features:        defaultFeatures(),
+			Now:             func() time.Time { return time.Unix(h.now, 0) },
 		},
 	}
 }
@@ -677,7 +676,7 @@ func TestEngineFirstDryRunNoPosts(t *testing.T) {
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash",
 		map[string]any{"temperature": 0.6}, map[string]any{"description": ""}))
 
-	res := h.engine("dry-run", []string{"ds.deepseek-flash"}, false).Run(context.Background())
+	res := h.engine("dry-run", []string{"ds.deepseek-flash"}).Run(context.Background())
 	if res.ExitError {
 		t.Fatalf("dry run exit error: %s", res.ExitReason)
 	}
@@ -748,7 +747,7 @@ func TestEnginePilotApplyThenUnchangedSecondRunZeroWrites(t *testing.T) {
 		map[string]any{"temperature": 0.7}, map[string]any{"description": "Existing"}))
 
 	// Pilot apply: only ds.deepseek-flash allowlisted.
-	allow := h.engine("apply", []string{"ds.deepseek-flash"}, false)
+	allow := h.engine("apply", []string{"ds.deepseek-flash"})
 	res := allow.Run(context.Background())
 	if res.ExitError {
 		t.Fatalf("apply error: %s", res.ExitReason)
@@ -801,7 +800,7 @@ func TestEnginePilotApplyThenUnchangedSecondRunZeroWrites(t *testing.T) {
 
 	// Second run with the same allowlist: zero writes.
 	h.fake.resetRequests()
-	res2 := h.engine("apply", []string{"ds.deepseek-flash"}, false).Run(context.Background())
+	res2 := h.engine("apply", []string{"ds.deepseek-flash"}).Run(context.Background())
 	if res2.ExitError {
 		t.Fatalf("second run error: %s", res2.ExitReason)
 	}
@@ -815,7 +814,7 @@ func TestEnginePilotApplyThenUnchangedSecondRunZeroWrites(t *testing.T) {
 	// Third run with all mapped enrolls the remaining model once, and a fourth
 	// run makes zero writes.
 	h.fake.resetRequests()
-	res3 := h.engine("apply", nil, true).Run(context.Background())
+	res3 := h.engine("apply", nil).Run(context.Background())
 	if res3.ExitError {
 		t.Fatalf("third run error: %s", res3.ExitReason)
 	}
@@ -823,7 +822,7 @@ func TestEnginePilotApplyThenUnchangedSecondRunZeroWrites(t *testing.T) {
 		t.Fatalf("third run should write once, got %d", len(h.fake.writes()))
 	}
 	h.fake.resetRequests()
-	res4 := h.engine("apply", nil, true).Run(context.Background())
+	res4 := h.engine("apply", nil).Run(context.Background())
 	if res4.ExitError {
 		t.Fatalf("fourth run error: %s", res4.ExitReason)
 	}
@@ -838,7 +837,7 @@ func TestEngineSameIDDriftAndRemovedEffort(t *testing.T) {
 	h.fake.setLive(orLiveWithEfforts("deepseek/deepseek-v4.1-flash", "max", "high", "low", "none"))
 	h.fake.setSaved("or.deepseek/deepseek-v4.1-flash", savedOverride("or.deepseek/deepseek-v4.1-flash",
 		map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(context.Background()); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -876,7 +875,7 @@ func TestEngineOperatorEditConflict(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3",
 		map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(context.Background()); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -948,7 +947,7 @@ func TestEngineCrashAfterRemoteSuccessBeforeSQLiteCommit(t *testing.T) {
 	// Restart the engine: recovery should detect remote == intended and finalize
 	// without any duplicate create/update.
 	h.restart()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(context.Background())
 	if res.ExitError {
 		t.Fatalf("run after crash: %s", res.ExitReason)
@@ -994,7 +993,7 @@ func TestEngineCrashAfterCreateBeforeSQLiteCommitNoDuplicateCreates(t *testing.T
 		t.Fatal(err)
 	}
 	h.fake.resetRequests()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
 	}
@@ -1023,7 +1022,7 @@ func TestEngineCrashBeforeRemoteWriteReplans(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1060,7 +1059,7 @@ func TestEngineCrashMidWriteUnknownConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.resetRequests()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
 	}
@@ -1088,7 +1087,7 @@ func TestEngineEmptyCatalogAndProvider429RetainValues(t *testing.T) {
 	// Start with a known control written.
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(context.Background()); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1143,7 +1142,7 @@ func TestEngineRouteCollisionWithState(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.resetRequests()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1167,7 +1166,7 @@ func TestEngineURLIdxChangeDoesNotBreakState(t *testing.T) {
 	row["urlIdx"] = 0
 	h.fake.setLive(row)
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1195,7 +1194,7 @@ func TestEngineDescriptionAndHelpText(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"), dsLive("deepseek-flash"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing description"}))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "   "}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
 	}
@@ -1231,7 +1230,7 @@ func TestEngineNativeMeterPartial(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	eng := h.engine("apply", nil, true)
+	eng := h.engine("apply", nil)
 	eng.Opts.Features.RequireNativeContextDisplay = true
 	res := eng.Run(ctx)
 	if res.ExitError {
@@ -1257,7 +1256,7 @@ func TestEngineReadbackMismatchKeepsError(t *testing.T) {
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
 	// Make the update handler write something else by intercepting: use
 	// a custom client that calls fake update but then corrupts the stored record.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	origUpdate := e.Client
 	_ = origUpdate
 	// Simulate mismatch: after update, remote control label differs.
@@ -1308,7 +1307,7 @@ func TestEngine409ReplansOnce(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
 	h.fake.conflictNext = true
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1333,7 +1332,7 @@ func TestEngineNoWriteAccessOrParams(t *testing.T) {
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
 	h.fake.noWriteAccess = true
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1359,7 +1358,7 @@ func TestEngineCreateOverrideAndAccessGrants(t *testing.T) {
 	defer h.close()
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.NewModelAccessGrants = []map[string]any{{"principal_type": "user", "principal_id": "u1", "permission": "read"}}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -1402,7 +1401,7 @@ func TestEngineUpdatePreservesGrantsAndOtherFields(t *testing.T) {
 		"temperature": 0.5, "system": "prompt", "knowledge": []any{"k"}, "tools": []any{"t"},
 	}, map[string]any{"description": "Existing", "icon": "i.png"})
 	h.fake.setSaved("ds.deepseek-flash", saved)
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1446,7 +1445,7 @@ func TestEngineCatalogFallbackForZai(t *testing.T) {
 		"id": "zai.glm-5.3", "name": "zai.glm-5.3", "object": "model", "created": 1,
 		"owned_by": "openai", "connection_type": "external", "provider": "", "urlIdx": 3,
 	})
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Catalog = cat
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -1492,7 +1491,7 @@ func TestEngineCatalogNotFetchedWhenProviderDataSufficient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Catalog = cat
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1514,7 +1513,7 @@ func TestEngineGlobalDefaultsFailureContinues(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "d"}))
 	h.fake.failConfig = true
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run should continue when global defaults fail: %s", res.ExitReason)
@@ -1531,7 +1530,7 @@ func TestEngineGlobalDefaultsConflictingDefault(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
 	h.fake.config["DEFAULT_MODEL_PARAMS"] = map[string]any{"reasoning_effort": "high"}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1552,7 +1551,7 @@ func TestEngineUnknownPrefixAndSkippedRows(t *testing.T) {
 		map[string]any{"id": "pipe-model", "name": "pipe", "pipe": map[string]any{"type": "pipe"}},
 	)
 	h.fake.setSaved("preset.custom", savedOverride("preset.custom", map[string]any{}, map[string]any{}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1571,7 +1570,7 @@ func TestEngineDiscoveryFailureExitError(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.failLive = 100
 	h.fake.failLiveStatus = 503
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(context.Background())
 	if !res.ExitError {
 		t.Fatal("expected exit error on discovery failure")
@@ -1586,7 +1585,7 @@ func TestEngineSavedInventoryFailureExitError(t *testing.T) {
 	defer h.close()
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.failSaved = 100
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(context.Background())
 	if !res.ExitError {
 		t.Fatal("expected exit error on saved inventory failure")
@@ -1602,7 +1601,7 @@ func TestEnginePermissionErrorStopsWrites(t *testing.T) {
 	h.fake.setLive(orLive("z-ai/glm-5.3"))
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "Existing"}))
 	// Wrap the client so writes return 403.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &permClient{APIClient: e.Client}
 	res := e.Run(context.Background())
 	if res.ExitError {
@@ -1629,7 +1628,7 @@ func TestEngineCreateFailureMarksError(t *testing.T) {
 	defer h.close()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.failCreate = true
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(context.Background())
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1650,7 +1649,7 @@ func TestEngineWriteCapAcrossModels(t *testing.T) {
 	for _, id := range []string{"m1", "m2", "m3"} {
 		h.fake.setSaved("or."+id, savedOverride("or."+id, map[string]any{}, map[string]any{"description": "Existing"}))
 	}
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Opts.MaxWritesPerRun = 2
 	res := e.Run(context.Background())
 	if res.ExitError {
@@ -1675,7 +1674,7 @@ func TestEngineMassRemovalGuard(t *testing.T) {
 		h.fake.setSaved("or."+id, savedOverride("or."+id, map[string]any{}, map[string]any{"description": "Existing"}))
 	}
 	h.fake.setLive(liveRows...)
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("run1: %s", res.ExitReason)
 	}
@@ -1728,7 +1727,7 @@ func TestEngineRecoveryMalformedPending(t *testing.T) {
 	}
 	h.fake.setLive(orLive("m"))
 	h.fake.setSaved("or.m", savedOverride("or.m", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", []string{"or.m"}, false)
+	e := h.engine("apply", []string{"or.m"})
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1756,7 +1755,7 @@ func TestEngineRecoveryTargetMissing(t *testing.T) {
 	}
 	// Remote has no saved record; live present.
 	h.fake.setLive(orLive("m"))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1780,7 +1779,7 @@ func TestEngineRecoveryCreateNotApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.setLive(dsLive("deepseek-flash"))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1805,7 +1804,7 @@ func TestEngineExistingControlOnSecondRunNotOwnedPreserved(t *testing.T) {
 			"options": map[string]any{"only": map[string]any{"label": "Only", "params": map[string]any{"thinking": map[string]any{"type": "disabled"}}}},
 		}}},
 		map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1830,7 +1829,7 @@ func TestEngineNoCatalogCallsWhenAllFieldsPresentDeepSeekAndOpenCode(t *testing.
 	h.fake.setLive(dsLive("deepseek-flash"), zenLive("glm-5.3"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "d"}))
 	h.fake.setSaved("zen.glm-5.3", savedOverride("zen.glm-5.3", map[string]any{}, map[string]any{"description": "d"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -1846,13 +1845,13 @@ func TestEngineDryRunWithStateDoesNotOverwriteOwnership(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	if res := e.Run(ctx); res.ExitError {
 		t.Fatalf("apply run: %s", res.ExitReason)
 	}
 	before, _ := h.store.GetByRoute(ctx, "home", "ds-prod", "deepseek-flash")
 	h.fake.resetRequests()
-	dry := h.engine("dry-run", nil, true)
+	dry := h.engine("dry-run", nil)
 	res := dry.Run(ctx)
 	if res.ExitError {
 		t.Fatalf("dry run: %s", res.ExitReason)
@@ -2042,7 +2041,7 @@ func TestEnginePublicCheck(t *testing.T) {
 	// Not stored under right id? Fix:
 	h.fake.setSaved("or.z-ai/glm-5.3", savedOverride("or.z-ai/glm-5.3", map[string]any{}, map[string]any{"description": "d"}))
 	h.fake.resetRequests()
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	res := e.Run(context.Background())
 	if res.ExitError {
 		t.Fatalf("run: %s", res.ExitReason)
@@ -2065,7 +2064,7 @@ func TestEngineReplanWhenRecordChangesBeforeWrite(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	// Wrap client: on the first GetSaved for the pre-write re-read, add an
 	// operator control so the re-plan preserves it and writes nothing.
 	e.Client = &changingClient{APIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
@@ -2118,7 +2117,7 @@ func TestEngineCreateSkipsIfRecordAppears(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	// No saved record at ListSaved time; wrapper adds one before pre-read GetSaved.
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &appearingClient{APIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
 	res := e.Run(ctx)
 	if res.ExitError {
@@ -2150,7 +2149,7 @@ func TestEngineReplanListenerUsesGlobalDefaults(t *testing.T) {
 	ctx := context.Background()
 	h.fake.setLive(dsLive("deepseek-flash"))
 	h.fake.setSaved("ds.deepseek-flash", savedOverride("ds.deepseek-flash", map[string]any{}, map[string]any{"description": "Existing"}))
-	e := h.engine("apply", nil, true)
+	e := h.engine("apply", nil)
 	e.Client = &changingClient{APIClient: e.Client, fake: h.fake, id: "ds.deepseek-flash"}
 	e.globalDefaults = map[string]any{"temperature": 0.2}
 	if res := e.Run(ctx); res.ExitError {

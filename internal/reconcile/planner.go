@@ -291,7 +291,7 @@ func Plan(in Input) Decision {
 		}
 		return d
 	}
-	allowed := in.Policy.ApplyAllMapped || in.Policy.ApplyAllowlist[in.OWUIID]
+	allowed := len(in.Policy.ApplyAllowlist) == 0 || in.Policy.ApplyAllowlist[in.OWUIID]
 	if !allowed {
 		d.Action = ActionSkip
 		d.Status = StatusSkipped
@@ -1080,7 +1080,7 @@ func (p Policy) IsAllowed(owuiID string) bool {
 	if !p.Apply {
 		return false
 	}
-	if p.ApplyAllMapped {
+	if len(p.ApplyAllowlist) == 0 {
 		return true
 	}
 	return p.ApplyAllowlist[owuiID]

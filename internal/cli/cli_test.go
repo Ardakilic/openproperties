@@ -72,7 +72,6 @@ connections:
   or-prod: {prefix: or, catalog: openrouter, adapter: openrouter}
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 features:
   reasoning_controls: true
   context_description_if_empty: true
@@ -222,12 +221,12 @@ func TestRunAndServeConfigErrors(t *testing.T) {
 		{"missing secret", map[string]string{"OWUI_URL": "http://127.0.0.1:1"}, testConfig},
 		{"bad url", map[string]string{"OWUI_URL": "not-a-url", "OWUI_KEY": "k"}, testConfig},
 		{"missing secret file", map[string]string{"OWUI_URL": "http://127.0.0.1:1", "OWUI_KEY_FILE": "/nonexistent/secret"}, testConfig},
-		{"apply fails closed", map[string]string{"OWUI_URL": "http://127.0.0.1:1", "OWUI_KEY": "k", "SYNC_MODE": "apply"},
-			"connections:\n  a: {prefix: a, catalog: openrouter, adapter: openrouter}\napply_allowlist: []\napply_all_mapped_models: false\n"},
+		{"invalid log level", map[string]string{"OWUI_URL": "http://127.0.0.1:1", "OWUI_KEY": "k", "LOG_LEVEL": "verbose"}, testConfig},
+		{"invalid log format", map[string]string{"OWUI_URL": "http://127.0.0.1:1", "OWUI_KEY": "k", "LOG_FORMAT": "xml"}, testConfig},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"OWUI_URL", "OWUI_KEY", "OWUI_KEY_FILE", "SYNC_MODE"} {
+			for _, k := range []string{"OWUI_URL", "OWUI_KEY", "OWUI_KEY_FILE", "SYNC_MODE", "LOG_LEVEL", "LOG_FORMAT"} {
 				t.Setenv(k, "")
 				_ = os.Unsetenv(k)
 			}
@@ -388,6 +387,208 @@ func TestRunApplyExitZeroWrites(t *testing.T) {
 	}
 	if strings.Contains(out.String()+errBuf.String(), "secret-key") {
 		t.Error("secret leaked")
+	}
+}
+
+func TestRunApplyEmptyAllowlist(t *testing.T) {
+	fake, srv := newFakeServer(t, false)
+	fake.setSaved("ds.deepseek-flash", map[string]any{
+		"id": "ds.deepseek-flash", "name": "ds.deepseek-flash", "base_model_id": nil,
+		"params": map[string]any{"temperature": 0.5}, "meta": map[string]any{"description": "Existing"},
+		"is_active": true, "updated_at": 1000, "created_at": 1000,
+	})
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := strings.ReplaceAll(testConfig, "%STATE%", stateDir)
+	content = strings.Replace(content, `apply_allowlist: ["ds.deepseek-flash"]`, "apply_allowlist: []", 1)
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OWUI_URL", srv.URL)
+	t.Setenv("OWUI_KEY", "secret-key")
+	t.Setenv("SYNC_MODE", "apply")
+	_ = os.Unsetenv("OWUI_KEY_FILE")
+	_ = os.Unsetenv("LOG_LEVEL")
+	_ = os.Unsetenv("LOG_FORMAT")
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test")
+	if code != ExitOK {
+		t.Fatalf("apply with empty allowlist exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if len(fake.posts()) != 1 || fake.posts()[0] != "POST /api/v1/models/model/update" {
+		t.Errorf("posts = %v", fake.posts())
+	}
+}
+
+func TestRunLoggingDefaultTextAndJSON(t *testing.T) {
+	fake, srv := newFakeServer(t, false)
+	fake.setSaved("ds.deepseek-flash", map[string]any{
+		"id": "ds.deepseek-flash", "name": "ds.deepseek-flash", "base_model_id": nil,
+		"params": map[string]any{}, "meta": map[string]any{"description": ""},
+		"is_active": true, "updated_at": 1000, "created_at": 1000,
+	})
+	stateDir := t.TempDir()
+	cfgPath := writeConfig(t, stateDir)
+	t.Setenv("OWUI_URL", srv.URL)
+	t.Setenv("OWUI_KEY", "k")
+	_ = os.Unsetenv("OWUI_KEY_FILE")
+	_ = os.Unsetenv("SYNC_MODE")
+	_ = os.Unsetenv("LOG_LEVEL")
+	_ = os.Unsetenv("LOG_FORMAT")
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test"); code != ExitOK {
+		t.Fatalf("default run exit = %d, stderr=%s", code, errBuf.String())
+	}
+	textOut := out.String()
+	if !strings.Contains(textOut, "level=INFO") || !strings.Contains(textOut, `msg="model-sync run"`) {
+		t.Errorf("default output not info text: %s", textOut)
+	}
+	if strings.Contains(textOut, "level=DEBUG") {
+		t.Errorf("default output must not include debug: %s", textOut)
+	}
+
+	t.Setenv("LOG_FORMAT", "json")
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test"); code != ExitOK {
+		t.Fatalf("json run exit = %d, stderr=%s", code, errBuf.String())
+	}
+	sawRun := false
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid JSON log line %q: %v", line, err)
+		}
+		if _, ok := rec["time"]; !ok {
+			t.Errorf("JSON log missing time: %s", line)
+		}
+		if _, ok := rec["level"]; !ok {
+			t.Errorf("JSON log missing level: %s", line)
+		}
+		if _, ok := rec["msg"]; !ok {
+			t.Errorf("JSON log missing msg: %s", line)
+		}
+		if rec["msg"] == "model-sync run" {
+			sawRun = true
+			if rec["mode"] != "dry-run" || rec["instance"] != "home" {
+				t.Errorf("JSON attrs wrong: %s", line)
+			}
+		}
+	}
+	if !sawRun {
+		t.Errorf("missing model-sync run record: %s", out.String())
+	}
+}
+
+func TestRunLoggingDebugUnresolvedReasoning(t *testing.T) {
+	// Z.ai rows carry no reasoning metadata; with reasoning controls disabled
+	// no catalog download is needed, so the debug record stays offline.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/models", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+			map[string]any{
+				"id": "zai.glm-5.3", "name": "zai.glm-5.3", "object": "model",
+				"connection_type": "external", "urlIdx": 0,
+				"context_window": 128000, "max_output_tokens": 8192,
+				"input_modalities": []any{"text"},
+			},
+		}})
+	})
+	mux.HandleFunc("/api/v1/models/all", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{})
+	})
+	mux.HandleFunc("/api/v1/configs/models", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"DEFAULT_MODEL_PARAMS": nil})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	content := "instance: home\nstate_dir: " + dir + "\nconnections:\n  zai-prod: {prefix: zai, catalog: zai, adapter: zai}\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OWUI_URL", srv.URL)
+	t.Setenv("OWUI_KEY", "k")
+	_ = os.Unsetenv("OWUI_KEY_FILE")
+	_ = os.Unsetenv("SYNC_MODE")
+
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("LOG_FORMAT", "json")
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test"); code != ExitOK {
+		t.Fatalf("debug run exit = %d, stderr=%s", code, errBuf.String())
+	}
+	found := false
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid JSON log line %q: %v", line, err)
+		}
+		if rec["msg"] == "unresolved reasoning metadata" {
+			if rec["level"] != "DEBUG" || rec["model"] != "zai.glm-5.3" {
+				t.Errorf("debug record wrong: %s", line)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected unresolved reasoning metadata debug record: %s", out.String())
+	}
+
+	t.Setenv("LOG_LEVEL", "info")
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test"); code != ExitOK {
+		t.Fatalf("info run exit = %d, stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "unresolved reasoning metadata") {
+		t.Errorf("info level must suppress debug record: %s", out.String())
+	}
+}
+
+func TestRunInvalidLogEnvFailsBeforeHTTP(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"LOG_LEVEL", "LOG_LEVEL"}, {"LOG_FORMAT", "LOG_FORMAT"},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			var hits int
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				hits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer srv.Close()
+			cfgPath := writeConfig(t, t.TempDir())
+			t.Setenv("OWUI_URL", srv.URL)
+			t.Setenv("OWUI_KEY", "k")
+			_ = os.Unsetenv("OWUI_KEY_FILE")
+			_ = os.Unsetenv("SYNC_MODE")
+			_ = os.Unsetenv("LOG_LEVEL")
+			_ = os.Unsetenv("LOG_FORMAT")
+			bad := "verbose"
+			if tc.env == "LOG_FORMAT" {
+				bad = "xml"
+			}
+			t.Setenv(tc.env, bad)
+			var out, errBuf bytes.Buffer
+			code := Run([]string{"run", "--config", cfgPath}, &out, &errBuf, "test")
+			if code != ExitUsage {
+				t.Fatalf("exit = %d, want %d (stderr=%s)", code, ExitUsage, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), tc.want) {
+				t.Errorf("stderr = %q, want %s", errBuf.String(), tc.want)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if hits != 0 {
+				t.Errorf("HTTP called %d times before validation failure", hits)
+			}
+		})
 	}
 }
 

@@ -10,7 +10,6 @@ connections:
   ds-prod: {prefix: ds, catalog: deepseek, adapter: deepseek}
   zai-prod: {prefix: zai, catalog: zai, adapter: zai}
 apply_allowlist: ["ds.deepseek-flash"]
-apply_all_mapped_models: false
 new_model_access_grants: []
 features:
   reasoning_controls: true

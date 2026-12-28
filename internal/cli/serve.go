@@ -17,8 +17,25 @@ import (
 	"github.com/Ardakilic/openproperties/internal/store"
 )
 
-func newLogger(w io.Writer) *slog.Logger {
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+func parseLogLevel(level string) slog.Level {
+	switch level {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func newLogger(w io.Writer, level slog.Level, format string) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: level}
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
 }
 
 // engineFromConfig builds the engine and opens the store.
@@ -53,7 +70,6 @@ func engineFromConfig(cfg *config.Config, logger *slog.Logger) (*reconcile.Engin
 			Connections:          conns,
 			ExtraListConnections: cfg.ExtraListConnections,
 			ApplyAllowlist:       cfg.ApplyAllowlist,
-			ApplyAllMappedModels: cfg.ApplyAllMappedModels,
 			MaxWritesPerRun:      cfg.MaxWritesPerRun,
 			NewModelAccessGrants: cfg.NewModelAccessGrants,
 			Features: reconcile.Features{
@@ -75,7 +91,7 @@ func engineFromConfig(cfg *config.Config, logger *slog.Logger) (*reconcile.Engin
 
 // runOnceImplementation executes one cycle and returns an exit code.
 func runOnceImplementation(cfg *config.Config, stdout, stderr io.Writer, version string) int {
-	logger := newLogger(stdout)
+	logger := newLogger(stdout, parseLogLevel(cfg.LogLevel), cfg.LogFormat)
 	logger.Info("model-sync run", "version", version, "mode", string(cfg.Mode), "instance", cfg.Instance)
 	eng, st, err := engineFromConfig(cfg, logger)
 	if err != nil {
@@ -99,7 +115,7 @@ func runOnceImplementation(cfg *config.Config, stdout, stderr io.Writer, version
 
 // serveLoopImpl runs the scheduler until SIGINT/SIGTERM.
 func serveLoopImpl(cfg *config.Config, stdout, stderr io.Writer, version string) int {
-	logger := newLogger(stdout)
+	logger := newLogger(stdout, parseLogLevel(cfg.LogLevel), cfg.LogFormat)
 	logger.Info("model-sync serve", "version", version, "mode", string(cfg.Mode), "instance", cfg.Instance,
 		"poll_interval", cfg.PollInterval.String())
 	eng, st, err := engineFromConfig(cfg, logger)

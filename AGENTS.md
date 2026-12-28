@@ -55,8 +55,12 @@ for the full design plan.
 
 ## Runtime invariants
 
-- Dry-run is the default (`SYNC_MODE` unset or `dry-run` never writes). Apply mode fails
-  closed: an empty `apply_allowlist` with `apply_all_mapped_models: false` exits 2.
+- Dry-run is the default (`SYNC_MODE` unset or `dry-run` never writes). In apply mode an
+  empty `apply_allowlist` allows all mapped models on configured connections; a non-empty
+  list restricts writes to the listed Open WebUI IDs. `apply_all_mapped_models` is removed.
+- Logs are structured `log/slog` output to stdout; `LOG_LEVEL` (`debug`/`info`/`warn`/`error`,
+  default `info`) and `LOG_FORMAT` (`text`/`json`, default `text`) are validated at startup
+  and invalid values exit 2.
 - Never log or store the Open WebUI API key. It is read once at startup from `OWUI_KEY` or
   `OWUI_KEY_FILE` (`/run/secrets/owui_key` in Compose); restart after rotating it.
 - Never call `GET /openai/config` (returns plaintext keys) or `POST /api/v1/models/sync`

@@ -360,13 +360,19 @@ func TestComposeDefinitions(t *testing.T) {
 		t.Errorf("command = %v", svc["command"])
 	}
 	env, _ := svc["environment"].(map[string]any)
-	for _, key := range []string{"OWUI_URL", "OWUI_KEY_FILE", "SYNC_MODE"} {
+	for _, key := range []string{"OWUI_URL", "OWUI_KEY_FILE", "SYNC_MODE", "LOG_LEVEL", "LOG_FORMAT"} {
 		if _, ok := env[key]; !ok {
 			t.Errorf("environment missing %s", key)
 		}
 	}
 	if !strings.Contains(env["SYNC_MODE"].(string), "dry-run") {
 		t.Errorf("SYNC_MODE default should be dry-run: %v", env["SYNC_MODE"])
+	}
+	if !strings.Contains(env["LOG_LEVEL"].(string), "info") {
+		t.Errorf("LOG_LEVEL default should be info: %v", env["LOG_LEVEL"])
+	}
+	if !strings.Contains(env["LOG_FORMAT"].(string), "text") {
+		t.Errorf("LOG_FORMAT default should be text: %v", env["LOG_FORMAT"])
 	}
 	if !containsString(svc["volumes"], "model-sync-data:/data") {
 		t.Errorf("volumes missing state volume: %v", svc["volumes"])
@@ -435,7 +441,7 @@ func TestExampleConfigAndIgnoreEntries(t *testing.T) {
 		"or-prod", "zen-prod", "ds-prod", "zai-prod", "poll_interval: 1h", "catalog_ttl: 24h",
 		"max_writes_per_run: 25", "new_model_access_grants", "context_description_if_empty",
 		"context_help_on_managed_controls", "require_native_context_display", "manage_vision", "manage_compaction",
-		"apply_allowlist", "apply_all_mapped_models", "extra_list_connections",
+		"apply_allowlist", "extra_list_connections",
 	} {
 		if !strings.Contains(example, key) {
 			t.Errorf("config.example.yaml missing %q", key)
